@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,8 +24,7 @@ import (
 )
 
 var (
-	listenPort int
-	sequence   atomic.Int64
+	sequence atomic.Int64
 	stream   = &http.Client{Transport: &http.Transport{
 		Proxy:                 nil,
 		MaxIdleConns:          32,
@@ -43,11 +41,6 @@ func main() {
 	web := flag.String("web", "./web", "静态页面目录")
 	cache := flag.String("cache", "./cache", "转码/解密缓存目录")
 	flag.Parse()
-	if _, portText, splitErr := net.SplitHostPort(*addr); splitErr == nil {
-		if parsedPort, convErr := strconv.Atoi(portText); convErr == nil {
-			listenPort = parsedPort
-		}
-	}
 	dataRoot = *data
 	webDir = *web
 
@@ -93,7 +86,6 @@ func main() {
 	mux.HandleFunc("/rs/", handleStream)
 	mux.HandleFunc("/probe", handleProbe)
 	mux.HandleFunc("/dec", handleDec)
-	mux.HandleFunc("/appplay/", handleAppPlay)
 	mux.HandleFunc("/tc", handleTranscode)
 	mux.HandleFunc("/clientlog", handleClientLog)
 	mux.HandleFunc("/comments", handleComments)
@@ -229,7 +221,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		items, total, derr := fetchDanmaku(vid, sid, int64(startMs), int64(durMs), cookieMap)
-		log.Printf("danmaku sid=%s vid=%s cookies=%d items=%d total=%d err=%v", sid, vid, len(cookieMap), len(items), total, derr)
+		log.Printf("danmaku sid=%s vid=%s items=%d total=%d err=%v", sid, vid, len(items), total, derr)
 		if derr != nil {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": derr.Error()})
 			return
@@ -256,41 +248,13 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 		body, _ = json.Marshal(payload)
 	}
 	start := time.Now()
-	action, _ := payload["action"].(string)
+	response := core.NativeRequest(string(body))
 	var res struct {
 		Ok    bool   `json:"ok"`
 		Error string `json:"error"`
 	}
-	response := ""
-
-	// 预取：官方 App 通道预热下一集地址（前端用的是 action=preload）
-	if action == "preload" && sidecarReady() {
-		if out, ok := appPreload(r.Context(), payload); ok {
-			response = string(out)
-		}
-	}
-
-	// 侧车优先：旧通道对已收紧的接口要重试 2.5~4s 才失败，直接走官方 App 通道
-	if response == "" && (action == "resolve" || action == "fallback") && sidecarReady() {
-		if plan, ferr := appResolveFallback(r.Context(), payload); ferr == nil {
-			response = string(plan)
-		} else {
-			log.Printf("resolve sidecar-first 失败，回退 core: %v", ferr)
-		}
-	}
-
-	if response == "" {
-		response = core.NativeRequest(string(body))
-		_ = json.Unmarshal([]byte(response), &res)
-		if !res.Ok && (action == "resolve" || action == "fallback") && sidecarReady() {
-			if fallback, ferr := appResolveFallback(r.Context(), payload); ferr == nil {
-				response = string(fallback)
-			} else {
-				log.Printf("resolve fallback=app-v5 失败: %v", ferr)
-			}
-		}
-	}
 	_ = json.Unmarshal([]byte(response), &res)
+	action, _ := payload["action"].(string)
 	log.Printf("api action=%s ok=%v err=%q %s", action, res.Ok, res.Error, time.Since(start).Round(time.Millisecond))
 	if strings.HasPrefix(action, "hgLogin") {
 		if len(response) > 600 {

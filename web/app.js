@@ -1008,8 +1008,6 @@ function mseMime() {
 }
 
 function hevcSupported() {
-  // 超分兜底：强制 H.264 转码路径（HEVC 硬件帧在部分显卡上无法被 WebGL 读取）
-  if (window.__srForceMse) return false;
   try {
     const probe = document.createElement('video');
     const type = probe.canPlayType(HEVC_MIME);
@@ -1194,7 +1192,6 @@ MseStream.prototype.handleSeeking = function () {
 };
 
 function teardownPlayer() {
-  if (window.HGSuperRes) window.HGSuperRes.disable();
   const video = $('video');
   if (playerState.mse) { playerState.mse.destroy(); playerState.mse = null; }
   video.onloadedmetadata = null;
@@ -1245,7 +1242,6 @@ function playDirect(stream, startTime, token) {
   video.oncanplay = function () { clog('direct canplay'); };
   video.onstalled = function () { clog('direct stalled'); };
   video.src = '/dec?' + streamQuery(stream) + '&v=' + token;
-  applyPictureEnhance();
   video.play().then(function () {
     clog('direct play() resolved');
   }).catch(function (e) {
@@ -1291,7 +1287,6 @@ async function startMse(stream, startTime, token) {
   });
   playerState.mse.load(startTime, duration);
   dmLoad(token);
-  applyPictureEnhance();
 }
 
 let playGeneration = 0;
@@ -1398,7 +1393,6 @@ function schedulePrefetch() {
 async function applyPlan(plan, startTime) {
   try {
     const token = ++playerState.token;
-    applyPictureEnhance();
     updateCommentCount();
     renderQuality();
     if (await tryDirectPlay(plan, startTime || 0)) {
@@ -1818,10 +1812,10 @@ async function dmLoad(token, force) {
   dmItems = [];
   dmIndex = 0;
   dmClear();
-  if (!dm.on && !force) { clog('danmaku 跳过: 弹幕开关关闭'); return; }
+  if (!dm.on && !force) return;
   const sid = seriesIDOf(state.drama);
   const vid = currentVideoID();
-  if (!sid || !vid) { clog('danmaku 跳过: sid=' + sid + ' vid=' + vid); return; }
+  if (!sid || !vid) return;
   dmLoadedToken = token;
   const video = $('video');
   const end = Math.max(60000, Math.ceil((isFinite(video.duration) && video.duration > 0 ? video.duration : 300) * 1000));
@@ -3115,87 +3109,19 @@ function saveSettings() {
   try { localStorage.setItem('hg:settings', JSON.stringify(settingsState)); } catch (e) { /* 忽略 */ }
 }
 
-// —— GPU 超分（WebGL2，实现在 sr.js）：重建放大 + CAS 锐化，全程 GPU ——
-function ensureSrCanvas(show) {
-  const box = document.querySelector('.player-video');
-  if (!box) return null;
-  let canvas = document.getElementById('p-sr');
-  if (!canvas) {
-    canvas = document.createElement('canvas');
-    canvas.id = 'p-sr';
-    const video = document.getElementById('video');
-    if (video && video.parentNode === box) video.insertAdjacentElement('afterend', canvas);
-    else box.appendChild(canvas);
-  }
-  canvas.style.display = show ? 'block' : 'none';
-  return canvas;
-}
-
-function srSharpness() {
-  if (settingsState.sharpen === 'strong') return 1.0;
-  if (settingsState.sharpen === 'light') return 0.4;
-  return 0.7;
-}
-
-function disablePictureEnhance() {
-  if (window.HGSuperRes) window.HGSuperRes.disable();
-  const canvas = document.getElementById('p-sr');
-  if (canvas) canvas.style.display = 'none';
-  const v = document.getElementById('video');
-  if (v) { v.style.opacity = ''; v.style.filter = ''; }
+function sharpenFilter() {
+  if (!settingsState.sr) return '';
+  const k = settingsState.sharpen === 'strong' ? 3.2 : settingsState.sharpen === 'light' ? 1.7 : 2.4;
+  const a = -((k - 1) / 4);
+  const el = document.querySelector('#hg-sharpen feConvolveMatrix');
+  if (el) el.setAttribute('kernelMatrix', `0 ${a} 0 ${a} ${k} ${a} 0 ${a} 0`);
+  return 'url(#hg-sharpen)';
 }
 
 function applyPictureEnhance() {
   const v = document.getElementById('video');
   if (!v) return;
-  v.style.filter = ''; // 旧的 SVG 卷积滤镜走 CPU，已废弃
-  if (!settingsState.sr) {
-    window.__srForceMse = false;
-    window.__srMseTried = false;
-    disablePictureEnhance();
-    return;
-  }
-  const canvas = ensureSrCanvas(true);
-  if (!canvas || !window.HGSuperRes) return;
-  clog('sr 开启 sharp=' + srSharpness());
-  const ok = window.HGSuperRes.enable(v, canvas, {
-    sharp: srSharpness(),
-    onReady: function () {
-      try { clog('sr 生效 ' + JSON.stringify(window.HGSuperRes.status())); } catch (e) { /* 忽略 */ }
-    },
-    onFail: function (reason) {
-      try {
-        const st = window.HGSuperRes ? window.HGSuperRes.status() : {};
-        clog('sr 失败: ' + reason + ' ' + JSON.stringify(st));
-      } catch (e) { /* 忽略 */ }
-      // 第一次失败：自动切 H.264 转码路径重试（HEVC 硬件帧无法读回时，H.264 通常可以）
-      if (!window.__srMseTried && state.chapters && state.chapters[state.index]) {
-        window.__srMseTried = true;
-        window.__srForceMse = true;
-        disablePictureEnhance();
-        const at = ($('video') && $('video').currentTime) || 0;
-        clog('sr 回退：切 H.264 转码重试，at=' + at.toFixed(1));
-        toast('HEVC 帧无法读取，已切 H.264 转码重试超分…', 2600);
-        playEpisode(state.index, { startTime: at, quality: state.quality, keepTime: true });
-        return;
-      }
-      // 第二次仍失败：彻底关闭
-      settingsState.sr = false;
-      saveSettings();
-      const box = document.getElementById('st-sr');
-      if (box) box.checked = false;
-      disablePictureEnhance();
-      toast('GPU 超分已自动关闭：' + reason);
-    },
-  });
-  if (!ok) {
-    disablePictureEnhance();
-    if (!window.__srWarned) {
-      window.__srWarned = true;
-      const msg = (window.HGSuperRes && window.HGSuperRes.status().error) || '当前浏览器或显卡不支持 WebGL2';
-      toast('GPU 超分不可用：' + msg);
-    }
-  }
+  v.style.filter = sharpenFilter();
 }
 
 function openSettings() {
@@ -3234,39 +3160,6 @@ function bindSettings() {
     $('p-auto').addEventListener('change', (e) => { settingsState.autoNext = e.target.checked; saveSettings(); });
   }
   applyPictureEnhance();
-}
-
-function bindPictureInPictureHooks() {
-  const v = document.getElementById('video');
-  if (!v || v.__srPipBound) return;
-  v.__srPipBound = true;
-  const box = document.querySelector('.player-video');
-
-  const enter = function () {
-    if (settingsState.sr) {
-      window.__srPipPaused = true;
-      disablePictureEnhance();
-    }
-    // 页面内只留提示，避免和最容易浮在上层的 PiP 窗口出现两个画面
-    if (box) box.classList.add('pip-active');
-    toast('画中画播放中：页面内画面已隐藏，超分暂停', 2600);
-  };
-  const leave = function () {
-    if (box) box.classList.remove('pip-active');
-    if (window.__srPipPaused) {
-      window.__srPipPaused = false;
-      applyPictureEnhance();
-    }
-  };
-
-  v.addEventListener('enterpictureinpicture', enter);
-  v.addEventListener('leavepictureinpicture', leave);
-  // 某些触发方式（媒体中心按钮）事件不一定到，轮询兜底
-  setInterval(function () {
-    const active = document.pictureInPictureElement === v;
-    if (active && !window.__srPipActive) { window.__srPipActive = true; enter(); }
-    if (!active && window.__srPipActive) { window.__srPipActive = false; leave(); }
-  }, 800);
 }
 
 function bindViewEvents() {
@@ -4326,22 +4219,6 @@ async function scheduleDirectPrefetch() {
 
 function startDirectVideo(video, url) {
   video.src = url;
-  // ★ 直连（浏览器本地解密）路径必须自己加载弹幕：
-  //   旧实现只在服务器 /dec 路径的 loadedmetadata 里调 dmLoad，直连播放永远没有弹幕。
-  (function loadDanmakuOnce() {
-    let done = false;
-    const fire = function () {
-      if (done) return;
-      done = true;
-      try { dmLoad(playerState.token); } catch (e) { /* 忽略 */ }
-    };
-    if (video.readyState >= 1) fire();
-    else video.addEventListener('loadedmetadata', function once() {
-      video.removeEventListener('loadedmetadata', once);
-      fire();
-    });
-  })();
-  applyPictureEnhance();
   video.play().then(function () {
     clog('direct: play() resolved');
   }).catch(function (e) {
@@ -4419,12 +4296,6 @@ window.addEventListener('error', (event) => {
   clog('window error: ' + (event.message || '') + ' @' + (event.filename || '') + ':' + (event.lineno || 0));
 });
 
-if (window.HGSuperRes) {
-  window.addEventListener('resize', function () { if (settingsState.sr) window.HGSuperRes.layout(); });
-  document.addEventListener('fullscreenchange', function () { if (settingsState.sr) window.HGSuperRes.layout(); });
-}
-applyPictureEnhance();
-bindPictureInPictureHooks();
 dmApplyStyle();
 clog('页面加载 v8 ' + location.href);
 bindEvents();

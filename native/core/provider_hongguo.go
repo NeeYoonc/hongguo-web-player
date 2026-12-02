@@ -205,7 +205,7 @@ func (d *Downloader) resolveHongguoMedia(ctx context.Context, task Task) (provid
 	if err := ctx.Err(); err != nil {
 		return providerMedia{}, err
 	}
-	media, pageErr := d.resolveHongguoWebMedia(ctx, seriesID, videoID)
+	media, pageErr := d.resolveHongguoWebMedia(ctx, seriesID, videoID, episodeFromRaw(task.Chapter.CurrentEpisode))
 	if pageErr == nil {
 		return media, nil
 	}
@@ -215,29 +215,59 @@ func (d *Downloader) resolveHongguoMedia(ctx context.Context, task Task) (provid
 	return providerMedia{}, fmt.Errorf("红果 App 取流失败：%v；网页取流失败：%w", publicError(nativeErr), publicError(pageErr))
 }
 
-func (d *Downloader) resolveHongguoWebMedia(ctx context.Context, seriesID, videoID string) (providerMedia, error) {
-	pageURL := hongguoBaseURL + "/player/" + url.PathEscape(seriesID) + "/" + url.PathEscape(videoID)
+func (d *Downloader) resolveHongguoWebMedia(ctx context.Context, seriesID, videoID string, episode int) (providerMedia, error) {
+	webID := videoID
+	if hongguoNumericID.MatchString(webID) {
+		// 网页端分集 ID 已改为 v1_xxx 形式，按集号从系列页的 vid_list 里取。
+		body, err := d.fetchProviderText(ctx, hongguoBaseURL+"/player/"+url.PathEscape(seriesID)+"/", hongguoBaseURL+"/")
+		if err != nil {
+			return providerMedia{}, err
+		}
+		page := routerLoaderMap(parseRouterData(body), "player_", "player_page")
+		detail, _ := page["seriesDetail"].(map[string]any)
+		if len(detail) == 0 {
+			detail = page
+		}
+		vids := anyList(detail["vid_list"])
+		idx := int(episode) - 1
+		if idx < 0 || idx >= len(vids) {
+			return providerMedia{}, fmt.Errorf("红果网页未找到第 %d 集", episode)
+		}
+		webID = strings.TrimSpace(fmt.Sprint(vids[idx]))
+	}
+	pageURL := hongguoBaseURL + "/player/" + url.PathEscape(seriesID) + "/" + url.PathEscape(webID)
 	body, err := d.fetchProviderText(ctx, pageURL, hongguoBaseURL+"/")
 	if err != nil {
 		return providerMedia{}, err
 	}
-	page := routerLoaderMap(parseRouterData(body), "player_", "player_page")
-	if mapString(page, "vid") != videoID || mapString(page, "series_id") != seriesID {
-		return providerMedia{}, fmt.Errorf("红果未返回所请求的剧集，可能仅允许网页试看；请在站点确认该集的访问权限")
+	match := regexp.MustCompile(`"contentUrl":"(https://hongguoduanju\.com/video/public/[^"]+\.mp4)"`).FindStringSubmatch(body)
+	if len(match) < 2 {
+		return providerMedia{}, errors.New("红果网页未提供公开播放地址，可能需要登录或 App 授权")
 	}
-	info, _ := page["video_player_info"].(map[string]any)
-	addresses := hongguoMediaAddresses(info)
-	if len(addresses) == 0 {
-		return providerMedia{}, fmt.Errorf("红果该集未提供公开播放地址，可能需要登录或 App 授权；不会将试看集冒充该集下载")
+	address := strings.ReplaceAll(match[1], `\/`, "/")
+	duration := time.Duration(0)
+	if m := regexp.MustCompile(`"duration":"PT(\d+)M(\d+)S"`).FindStringSubmatch(body); len(m) == 3 {
+		minutes, _ := strconv.Atoi(m[1])
+		seconds, _ := strconv.Atoi(m[2])
+		duration = time.Duration(minutes*60+seconds) * time.Second
 	}
-	duration, _ := strconv.ParseFloat(mapString(info, "duration"), 64)
-	media := providerMedia{URL: addresses[0], Referer: d.providerBaseURL(sourceHongguo) + "/", Duration: time.Duration(duration * float64(time.Second))}
-	for _, address := range addresses {
-		variant := media
-		variant.URL, variant.Variants = address, nil
-		media.Variants = append(media.Variants, variant)
+	return providerMedia{URL: address, Referer: hongguoBaseURL + "/", Duration: duration}, nil
+}
+
+func episodeFromRaw(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
 	}
-	return media, nil
+	var num int
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return num
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		n, _ := strconv.Atoi(strings.TrimSpace(str))
+		return n
+	}
+	return 0
 }
 
 func hongguoDramaFromAny(v any, category string) Drama {

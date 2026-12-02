@@ -62,6 +62,9 @@ type hongguoAppClient struct {
 	danmakuPending      map[string]*hongguoDanmakuCall
 	tagCursors          map[string]hongguoTagCursor
 	loginCookies        map[string]string
+	playbackCDID        string
+	playbackDevice       *hongguoPlaybackDeviceCall
+	compatPlaybackDevice *hongguoPlaybackDeviceCall
 }
 
 func (downloader *Downloader) hongguoClient() *hongguoAppClient {
