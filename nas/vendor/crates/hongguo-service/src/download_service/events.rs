@@ -1,0 +1,95 @@
+//! 进度事件发射。
+//!
+//! 高频进度会拖慢 UI，所以按「变化 <0.5% 或间隔 <500ms 不发」节流。
+//! 节流状态按任务 id 保存，不跨任务共享。
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+/// 节流间隔。
+const MIN_INTERVAL: Duration = Duration::from_millis(500);
+/// 最小百分比变化量。
+const MIN_PERCENT_DELTA: f64 = 0.5;
+
+/// 单个任务的节流状态。
+#[derive(Debug, Clone, Copy)]
+struct Throttle {
+    last_sent_at: Instant,
+    last_percent: f64,
+}
+
+/// 进度节流器。
+#[derive(Default)]
+pub struct ProgressThrottle {
+    states: Mutex<HashMap<String, Throttle>>,
+}
+
+impl ProgressThrottle {
+    /// 判断这次进度是否该发。
+    pub fn should_send(&self, id: &str, percent: f64) -> bool {
+        let mut guard = self.states.lock();
+        match guard.get(id) {
+            Some(prev) => {
+                let time_ok = prev.last_sent_at.elapsed() >= MIN_INTERVAL;
+                let delta_ok = (percent - prev.last_percent).abs() >= MIN_PERCENT_DELTA;
+                if time_ok && delta_ok {
+                    guard.insert(
+                        id.to_string(),
+                        Throttle {
+                            last_sent_at: Instant::now(),
+                            last_percent: percent,
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                guard.insert(
+                    id.to_string(),
+                    Throttle {
+                        last_sent_at: Instant::now(),
+                        last_percent: percent,
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    /// 任务结束时清掉状态，避免 HashMap 无限增长。
+    pub fn forget(&self, id: &str) {
+        self.states.lock().remove(id);
+    }
+}
+
+/// 事件载荷（强类型，禁 `json!` 裸拼）：字段与前端 zod schema 一一对应，改任何一侧字段必须**同 commit** 改另一侧。
+/// 单任务事件：完成 / 停止共用（`download-completed` / `download-stopped`）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TaskEvent {
+    pub id: String,
+}
+
+/// 单任务下载进度（`download-progress`）。高频事件，经 [`ProgressThrottle`] 节流。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProgressEvent {
+    pub id: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub percent: f64,
+}
+
+/// 任务失败事件（`download-failed`）。`error` 是 i18n key，前端直接渲染。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TaskFailureEvent {
+    pub id: String,
+    pub error: String,
+}
+
+/// 队列整体变化事件（`download-queue-changed`）：只作「重拉列表」的信号，
+/// 无字段。序列化为 `{}`。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct QueueChangedEvent {}

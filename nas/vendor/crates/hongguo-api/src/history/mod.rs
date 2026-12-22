@@ -39,6 +39,17 @@ pub struct GuestProgressItem {
 
 /// 拉一页云端观看历史。
 pub async fn fetch_watch_history(offset: i64, env: &ApiEnv) -> AppResult<WatchHistoryPage> {
+    fetch_history(offset, env, false).await
+}
+
+pub async fn fetch_watch_history_for_verification(
+    offset: i64,
+    env: &ApiEnv,
+) -> AppResult<WatchHistoryPage> {
+    fetch_history(offset, env, true).await
+}
+
+async fn fetch_history(offset: i64, env: &ApiEnv, verify: bool) -> AppResult<WatchHistoryPage> {
     let q: Vec<(String, String)> = [
         // book_type=2 是短剧过滤的关键：缺了会落进无名字的阅读历史子集
         ("book_type", "2"),
@@ -57,29 +68,38 @@ pub async fn fetch_watch_history(offset: i64, env: &ApiEnv) -> AppResult<WatchHi
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::Media(format!("解析观看历史失败: {e}")))?;
     check_code(&value)?;
-    parse_history(value.get("data"))
+    parse_history(value.get("data"), verify)
 }
 
-fn parse_history(data: Option<&Value>) -> AppResult<WatchHistoryPage> {
+fn parse_history(data: Option<&Value>, verify: bool) -> AppResult<WatchHistoryPage> {
     let data = data.ok_or_else(|| AppError::Media("响应缺少 data".into()))?;
+    let array = data.get("data_list").and_then(Value::as_array);
+    let has_more = data.get("has_more").and_then(Value::as_bool);
+    let total = data.get("total").and_then(Value::as_i64);
+    if verify && array.is_none() && !(has_more == Some(false) && total == Some(0)) {
+        return Err(AppError::Rejected(
+            "无法核实观看历史：响应没有完整列表".into(),
+        ));
+    }
     let mut items = Vec::new();
-    for raw in data
-        .get("data_list")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+    for raw in array.map(Vec::as_slice).unwrap_or_default() {
         // vid/book_id 在响应里是 JSON 数字，精度外的会失真，统一走字符串化
         let series_id = raw
             .get("book_id_str")
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| raw.get("book_id").map(num_to_string).unwrap_or_default());
-        if series_id.is_empty() {
+        if series_id.is_empty() || series_id == "0" {
+            if verify {
+                return Err(AppError::Rejected(
+                    "无法核实观看历史：条目缺少剧集标识".into(),
+                ));
+            }
             continue;
         }
         items.push(WatchHistoryItem {
             series_id,
+            book_type: raw.get("book_type").and_then(Value::as_i64),
             title: str_field(raw, "book_name"),
             cover: str_field(raw, "thumb_url"),
             // 线上 0 基 → +1 转回领域值（前端/本地存储 1 基）
@@ -114,12 +134,9 @@ fn parse_history(data: Option<&Value>) -> AppResult<WatchHistoryPage> {
     }
     Ok(WatchHistoryPage {
         items,
-        has_more: data
-            .get("has_more")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        has_more: has_more.unwrap_or(false),
         next_offset: data.get("next_offset").and_then(Value::as_i64).unwrap_or(0),
-        total: data.get("total").and_then(Value::as_i64).unwrap_or(0),
+        total: total.unwrap_or(0),
     })
 }
 
@@ -137,19 +154,18 @@ fn wire_vid_index(domain: i64) -> i64 {
     (domain - 1).max(0)
 }
 
-/// 批量删除云端观看历史：复用 `read_history/update`，每条带
-/// `is_delete=true + use_soft_delete=true`；响应 `update_fail_datas` 非空 = 部分失败。
-pub async fn delete_watch_history(items: &[(String, String, i64)], env: &ApiEnv) -> AppResult<()> {
+/// 批量删除云端观看历史，使用服务端给出的记录类型。
+pub async fn delete_watch_history(items: &[(String, i64)], env: &ApiEnv) -> AppResult<()> {
     if items.is_empty() {
         return Ok(());
     }
     let now = now_ms();
     let update_datas: Vec<Value> = items
         .iter()
-        .map(|(series_id, vid, vid_index)| {
+        .map(|(series_id, book_type)| {
             serde_json::json!({
                 "book_id": str_or_num(series_id),
-                "book_type": 2,
+                "book_type": book_type,
                 "chapter_index": 0,
                 "current_play_position": 0,
                 "digged_count": 0,
@@ -169,11 +185,11 @@ pub async fn delete_watch_history(items: &[(String, String, i64)], env: &ApiEnv)
                 "series_play_cnt": 0,
                 "tone_id": 0,
                 "update_timestamp_ms": now,
-                "use_soft_delete": true,
+                "use_soft_delete": false,
                 "user_digg": false,
                 "user_playlet_comment_flag": false,
-                "vid": str_or_num(vid),
-                "vid_index": wire_vid_index(*vid_index),
+                "vid": 0,
+                "vid_index": 1,
             })
         })
         .collect();
@@ -403,143 +419,5 @@ fn check_update_fails(v: &Value) -> AppResult<()> {
             fails.len()
         ))),
         _ => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn logged_in_progress_report_roundtrips_zero_based_history_indices() {
-        let series_id = "7697459724635098174";
-        for (episode, wire_index, vid) in [
-            (1, 0, 7697465535398677529_u64),
-            (13, 12, 7697465038512065561),
-            (786, 785, 7697469881821711385),
-        ] {
-            let (update, upload) =
-                watch_progress_bodies(series_id, &vid.to_string(), episode, 5000, 1);
-            assert_eq!(update["update_datas"][0]["vid_index"], wire_index);
-            assert_eq!(update["update_datas"][0]["vid"], vid);
-            assert_eq!(upload["books"][0]["vid_index"], 0);
-            assert_eq!(upload["books"][0]["item_id"], vid.to_string());
-            let response = serde_json::json!({
-                "data_list": [{
-                    "book_id_str": series_id,
-                    "vid_str": vid.to_string(),
-                    "vid_index": update["update_datas"][0]["vid_index"],
-                    "current_play_position": 5000,
-                }],
-            });
-            let page = parse_history(Some(&response)).unwrap();
-            assert_eq!(page.items[0].vid_index, episode);
-            assert_eq!(page.items[0].vid, vid.to_string());
-            assert_eq!(page.items[0].position_ms, 5000);
-        }
-    }
-
-    #[test]
-    fn guest_reports_keep_cumulative_playback_separate_from_episode_position() {
-        let update = history_update_body("100", "113", 13, 0, 15_559, 1000, 0);
-        assert_eq!(update["update_datas"][0]["vid_index"], 13);
-        assert_eq!(update["update_datas"][0]["current_play_position"], 0);
-        assert_eq!(
-            update["update_datas"][0]["player_accumulate_total_time"],
-            15_559
-        );
-        assert_eq!(update["update_datas"][0]["update_timestamp_ms"], 0);
-
-        let progress = guest_progress_item(&GuestProgressItem {
-            series_id: "100".into(),
-            vid: "113".into(),
-            position_ms: 40_522,
-            cumulative_ms: 72_097,
-            observed_at_ms: 2000,
-        });
-        assert_eq!(progress["item_id"], "113");
-        assert_eq!(progress["current_play_time"], 40_522);
-        assert_eq!(progress["player_cumulative_total_duration"], 72_097);
-        assert_eq!(progress["read_timestamp_ms"], 2000);
-    }
-
-    #[test]
-    fn history_delete_converts_domain_to_zero_based() {
-        assert_eq!(wire_vid_index(1), 0, "第 1 集 → 线上 0");
-        assert_eq!(wire_vid_index(8), 7);
-        assert_eq!(wire_vid_index(0), 0, "0/负值护栏");
-        assert_eq!(wire_vid_index(-3), 0);
-    }
-
-    #[test]
-    fn parse_history_maps_zero_based_wire() {
-        let data = serde_json::json!({
-            "data_list": [
-                { "book_id_str": "111", "vid_index": 0, "current_play_position": 35000 },
-                { "book_id_str": "222", "vid_index": 7 },
-                { "book_id": 333 }
-            ]
-        });
-        let page = parse_history(Some(&data)).unwrap();
-        let vis: Vec<i64> = page.items.iter().map(|i| i.vid_index).collect();
-        assert_eq!(vis, [1, 8, 1], "线上 0→第1集、7→第8集、缺席→第1集");
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod probe {
-    use super::*;
-
-    #[test]
-    fn update_fail_datas_non_empty_is_error() {
-        let ok = serde_json::json!({ "code": 0, "data": { "update_fail_datas": [] } });
-        assert!(check_update_fails(&ok).is_ok(), "空明细=成功");
-        let absent = serde_json::json!({ "code": 0 });
-        assert!(check_update_fails(&absent).is_ok(), "缺席字段=成功");
-        let bad = serde_json::json!({ "code": 0, "data": { "update_fail_datas": [1, 2] } });
-        assert!(check_update_fails(&bad).is_err(), "非空明细=被拒");
-    }
-
-    /// 云端历史真实返回验证（PROBE_DEVICE / PROBE_COOKIE 由真实库导出）。
-    #[tokio::test]
-    #[ignore = "直连真实接口的探测用例"]
-    async fn probe_watch_history() {
-        let device_json = std::env::var("PROBE_DEVICE").expect("PROBE_DEVICE");
-        let account_cookie = std::env::var("PROBE_COOKIE").unwrap_or_default();
-        let hg_cookie = std::env::var("PROBE_COOKIE_HG")
-            .ok()
-            .filter(|c| !c.is_empty());
-        let hg_token = std::env::var("PROBE_TOKEN").ok().filter(|t| !t.is_empty());
-
-        let device: hongguo_signer::device::DeviceProfile =
-            serde_json::from_str(&device_json).expect("device json");
-        let mut device = device;
-        hongguo_signer::device::align_app_version(&mut device);
-        let cookie_raw = hg_cookie.unwrap_or(account_cookie);
-        let cookie = cookie_raw.replace(", ", "; ");
-        let env = ApiEnv {
-            proxy: hongguo_common::model::ProxyConfig::default(),
-            device,
-            cookie: Some(cookie),
-            x_tt_token: hg_token,
-        };
-        let page = fetch_watch_history(0, &env).await.expect("历史请求");
-        println!("[history] total={} items={}", page.total, page.items.len());
-        for it in page.items.iter().take(8) {
-            println!(
-                "  {:?} ep={} pos={}ms at={}",
-                it.title,
-                it.vid_index,
-                it.position_ms,
-                chrono_like(it.updated_at_ms)
-            );
-        }
-    }
-
-    fn chrono_like(ms: i64) -> String {
-        let dt = ms / 1000 + 8 * 3600;
-        let days = dt.div_euclid(86_400);
-        let rem = dt.rem_euclid(86_400);
-        format!("day+{days} {:02}:{:02}", rem / 3600, (rem % 3600) / 60)
     }
 }

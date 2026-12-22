@@ -2,10 +2,8 @@
 
 use serde_json::Value;
 
-use super::check_interact_code;
 use super::model::{
     BookshelfEntry, FollowUpdateItem, FollowUpdatePage, InteractionItem, InteractionState,
-    MentionUser,
 };
 use crate::client::ApiEnv;
 use crate::danmaku::LQ_API_ORIGIN;
@@ -15,64 +13,6 @@ use hongguo_common::{AppError, AppResult};
 const BOOKSHELF_LIST_PATH: &str = "/reading/bookapi/bookshelf/video/list/v";
 const UGC_MGET_PATH: &str = "/reading/ugc/action/mget/v";
 const FOLLOW_LIST_PATH: &str = "/novel/articleapi/relation/get_user_action/v1/";
-
-const COMMENT_SOURCE_AT_MENTION: i64 = 1511;
-
-/// 拉评论 @ 提及候选（relation/list）。官方列表含官方 AI bot「小果」
-/// （is_ai_bot=true）；`series_id` 同时进路径与 body。
-pub async fn fetch_mention_list(series_id: &str, env: &ApiEnv) -> AppResult<Vec<MentionUser>> {
-    let book_id: i64 = series_id
-        .parse()
-        .map_err(|_| AppError::InvalidArgs(format!("剧 id 不是数字: {series_id}")))?;
-    let payload = serde_json::json!({
-        "comment_source": COMMENT_SOURCE_AT_MENTION,
-        "target_user_id": series_id,
-        "aid": 8662,
-        "count": 20,
-        "relation_list_business_param": { "book_id": book_id },
-    });
-    let raw = serde_json::to_vec(&payload)
-        .map_err(|e| AppError::Media(format!("构造提及列表请求失败: {e}")))?;
-    let path = format!("/novel/commentapi/relation/list/{series_id}/v1/");
-    let bytes = crate::client::api_call_reading(LQ_API_ORIGIN, &path, Some(raw), &[], env).await?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Media(format!("解析提及列表失败: {e}")))?;
-    check_interact_code(&value)?;
-    let mut items = Vec::new();
-    for raw in value
-        .pointer("/data/ugc_user_list")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let user_id = raw
-            .pointer("/base_info/user_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if user_id.is_empty() {
-            continue;
-        }
-        items.push(MentionUser {
-            user_id,
-            user_name: raw
-                .pointer("/base_info/user_name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            avatar: raw
-                .pointer("/base_info/user_avatar")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            is_ai_bot: raw
-                .pointer("/base_info/is_ai_bot")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        });
-    }
-    Ok(items)
-}
 
 /// 拉追更列表一页（get_user_action `action_channel=9`）：`cursor` 传上页响应的
 /// `cursor` 原文，首页传空串。「是否已追」没有独立接口——拉第一页本地判成员。
@@ -170,6 +110,22 @@ pub(super) fn parse_follow_updates(value: &Value) -> FollowUpdatePage {
 /// 拉账号的书架（收藏）列表，「我的收藏」页数据源；`target_user_id` 是
 /// 登录用户 uid。响应条目字段名未在非空样本中验证过，按同族字段容错解析。
 pub async fn fetch_bookshelf(target_user_id: &str, env: &ApiEnv) -> AppResult<Vec<BookshelfEntry>> {
+    fetch_bookshelf_inner(target_user_id, false, env).await
+}
+
+/// Only this complete, well-formed shelf snapshot can prove that a favorite disappeared.
+pub async fn fetch_bookshelf_strict(
+    target_user_id: &str,
+    env: &ApiEnv,
+) -> AppResult<Vec<BookshelfEntry>> {
+    fetch_bookshelf_inner(target_user_id, true, env).await
+}
+
+async fn fetch_bookshelf_inner(
+    target_user_id: &str,
+    strict: bool,
+    env: &ApiEnv,
+) -> AppResult<Vec<BookshelfEntry>> {
     let biz_query: Vec<(String, String)> =
         vec![("target_user_id".into(), target_user_id.to_string())];
     let bytes =
@@ -181,26 +137,40 @@ pub async fn fetch_bookshelf(target_user_id: &str, env: &ApiEnv) -> AppResult<Ve
         let msg = value.get("message").and_then(Value::as_str).unwrap_or("?");
         return Err(AppError::Media(format!("书架列表接口返回: {msg}")));
     }
-    let mut items = Vec::new();
-    for raw in value
+    parse_bookshelf(&value, strict)
+}
+
+fn parse_bookshelf(value: &Value, strict: bool) -> AppResult<Vec<BookshelfEntry>> {
+    if strict && value.pointer("/data/has_more").and_then(Value::as_bool) == Some(true) {
+        return Err(AppError::Media("收藏列表不完整".into()));
+    }
+    let rows = value
         .pointer("/data/video_shelf_info")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let series_id = ["series_id", "book_id", "item_id"]
-            .iter()
-            .find_map(|k| raw.get(*k).and_then(Value::as_str))
-            .map(str::to_string)
-            .or_else(|| {
-                ["series_id", "book_id", "item_id"]
-                    .iter()
-                    .find_map(|k| raw.get(*k).map(num_to_string))
-            })
-            .unwrap_or_default();
-        if series_id.is_empty() {
+        .and_then(Value::as_array);
+    if strict && rows.is_none() {
+        return Err(AppError::Media("收藏列表缺少条目数组".into()));
+    }
+    let rows = rows.map(Vec::as_slice).unwrap_or_default();
+    let mut items = Vec::with_capacity(rows.len());
+    for raw in rows {
+        let Some(series_id) = ["series_id", "book_id", "item_id"]
+            .into_iter()
+            .filter_map(|key| raw.get(key))
+            .find_map(bookshelf_id)
+        else {
+            if strict {
+                return Err(AppError::Media("收藏列表包含无法识别的条目".into()));
+            }
             continue;
-        }
+        };
+        let book_id = raw
+            .get("book_id")
+            .and_then(bookshelf_id)
+            .unwrap_or_else(|| series_id.clone());
+        let book_type = raw
+            .get("book_type")
+            .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+            .filter(|&value| value > 0);
         // 候选字段秒/毫秒形态并存，按值判量级（1e12 ≈ 2001 年起的毫秒戳）：
         // 毫秒原样用，秒形态 ×1000。
         let collect_time_ms = ["collect_time_ms", "collect_time", "create_time"]
@@ -215,6 +185,8 @@ pub async fn fetch_bookshelf(target_user_id: &str, env: &ApiEnv) -> AppResult<Ve
             .unwrap_or(0);
         items.push(BookshelfEntry {
             series_id,
+            book_id,
+            book_type,
             collect_time_ms,
             content_type,
         });
@@ -222,13 +194,16 @@ pub async fn fetch_bookshelf(target_user_id: &str, env: &ApiEnv) -> AppResult<Ve
     Ok(items)
 }
 
-/// JSON 数字 → 字符串（u64 精度无损）。
-fn num_to_string(v: &Value) -> String {
-    match v {
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        _ => String::new(),
+/// 排除空占位值，再按字段顺序尝试；JSON 整数保留 u64 全精度。
+pub(super) fn bookshelf_id(value: &Value) -> Option<String> {
+    if let Some(id) = value.as_str() {
+        let id = id.trim();
+        return (!id.is_empty() && id != "0").then(|| id.to_owned());
     }
+    value
+        .as_u64()
+        .filter(|&id| id != 0)
+        .map(|id| id.to_string())
 }
 
 /// 拉互动状态列表（`ugc/action/mget`，最近 100 条）——列表接口而非单集查询：
@@ -256,40 +231,37 @@ pub async fn fetch_interaction_state(env: &ApiEnv) -> AppResult<InteractionState
         .map(Vec::as_slice)
         .unwrap_or_default()
     {
-        let Some(video) = entry.get("video_data") else {
-            continue;
-        };
-        let vid = video.get("vid").and_then(Value::as_str).unwrap_or_default();
-        if vid.is_empty() {
-            continue;
+        if let Some(item) = entry.get("video_data").and_then(parse_interaction_item) {
+            state.items.push(item);
         }
-        let item = InteractionItem {
-            vid: vid.to_string(),
-            series_id: video
-                .get("series_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            user_digg: video.get("user_digg").and_then(Value::as_bool) == Some(true),
-            digged_count: video
-                .get("digged_count")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            followed: video
-                .pointer("/video_detail/followed")
-                .and_then(Value::as_bool)
-                == Some(true),
-            followed_cnt: video
-                .pointer("/video_detail/followed_cnt")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            series_title: video
-                .pointer("/video_detail/series_title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        };
-        state.items.push(item);
     }
     Ok(state)
+}
+
+pub(super) fn parse_interaction_item(video: &Value) -> Option<InteractionItem> {
+    Some(InteractionItem {
+        vid: video.get("vid").and_then(bookshelf_id)?,
+        series_id: video
+            .get("series_id")
+            .and_then(bookshelf_id)
+            .unwrap_or_default(),
+        user_digg: video.get("user_digg").and_then(Value::as_bool) == Some(true),
+        digged_count: video
+            .get("digged_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        followed: video
+            .pointer("/video_detail/followed")
+            .and_then(Value::as_bool)
+            == Some(true),
+        followed_cnt: video
+            .pointer("/video_detail/followed_cnt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        series_title: video
+            .pointer("/video_detail/series_title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
 }

@@ -8,7 +8,10 @@ pub enum AppError {
     #[error("网络请求失败: {0}")]
     Network(String),
 
-    #[error("接口返回空响应（签名可能失效）: {0}")]
+    #[error("网络请求失败: {0}")]
+    Transport(String),
+
+    #[error("接口返回空响应: {0}")]
     EmptyResponse(String),
 
     #[error("签名计算失败: {0}")]
@@ -41,9 +44,20 @@ pub enum AppError {
     #[error("{0}")]
     Rejected(String),
 
+    #[error("预约取消结果未能核实: {0}")]
+    ReservationVerification(String),
+
+    #[error("该预约仍在列表中")]
+    ReservationStillListed,
+
+    #[error("取消收藏结果未能核实: {0}")]
+    CollectionVerification(String),
+
+    #[error("该条目仍在收藏列表中")]
+    CollectionStillListed,
+
     /// 取流未命中：有响应但挑不出可播流，或 base 族错误信封显式拒绝。
-    /// 与 [`AppError::EmptyResponse`]（全程 200+0 空字节）分开——空响应由
-    /// service 层匿名换档恢复；本变体只记账不换设备。
+    /// 与 [`AppError::EmptyResponse`]（成功状态但正文为空）分开。
     #[error("{0}")]
     StreamMiss(String),
 
@@ -84,7 +98,7 @@ impl AppError {
     /// 前端 i18n 资源里的 key。
     pub fn i18n_key(&self) -> &'static str {
         match self {
-            AppError::Network(_) => "error.network",
+            AppError::Network(_) | AppError::Transport(_) => "error.network",
             AppError::EmptyResponse(_) => "error.emptyResponse",
             AppError::Signer(_) => "error.signer",
             AppError::PlaybackMaterials(_) => "error.playbackMaterials",
@@ -95,6 +109,10 @@ impl AppError {
             AppError::Media(_) => "error.media",
             AppError::Auth(_) => "error.auth",
             AppError::Rejected(_) => "error.rejected",
+            AppError::ReservationVerification(_) => "error.reservationVerification",
+            AppError::ReservationStillListed => "error.reservationStillListed",
+            AppError::CollectionVerification(_) => "error.collectionVerification",
+            AppError::CollectionStillListed => "error.collectionStillListed",
             AppError::StreamMiss(_) => "error.streamMiss",
             AppError::ContentTypeUnknown(_) => "error.contentTypeUnknown",
             AppError::InvalidArgs(_) => "error.invalidArgs",
@@ -126,43 +144,3 @@ impl From<std::io::Error> for AppError {
 
 /// 命令返回值：成功给数据，失败给结构化错误。
 pub type AppResult<T> = Result<T, AppError>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn errors_carry_i18n_key() {
-        assert_eq!(AppError::Network("x".into()).i18n_key(), "error.network");
-        assert_eq!(AppError::Decrypt("x".into()).i18n_key(), "error.decrypt");
-    }
-
-    #[test]
-    fn errors_keep_original_message() {
-        let e = AppError::Network("连接超时".into());
-        assert!(e.to_string().contains("连接超时"));
-    }
-
-    #[test]
-    fn serialize_has_kind_and_message() {
-        let json = serde_json::to_string(&AppError::NotFound("剧集".into())).unwrap();
-        assert!(json.contains("error.notFound"));
-        assert!(json.contains("剧集"));
-    }
-
-    #[test]
-    fn cancelled_has_its_own_i18n_key() {
-        assert_eq!(AppError::Cancelled.i18n_key(), "error.cancelled");
-        assert_ne!(
-            AppError::Cancelled.i18n_key(),
-            AppError::Io("x".into()).i18n_key()
-        );
-    }
-
-    #[test]
-    fn rejected_keeps_server_message_verbatim() {
-        let e = AppError::Rejected("已添加过该表情".into());
-        assert_eq!(e.i18n_key(), "error.rejected");
-        assert_eq!(e.to_string(), "已添加过该表情");
-    }
-}

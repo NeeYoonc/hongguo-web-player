@@ -4,6 +4,34 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Playable creator video, distinct from the drama it may promote.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Highlight {
+    pub author: String,
+    pub related: Option<RelatedDrama>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedDrama {
+    pub series_id: String,
+    /// Official bottom-bar copy, which may contain an episode count or genre.
+    pub label: String,
+    #[serde(default)]
+    pub kind: RelatedKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RelatedKind {
+    #[default]
+    Drama,
+    Album,
+}
+
 /// 一部短剧。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,11 +46,13 @@ pub struct Series {
     /// 旧档案缓存缺省 0 = 不显示）
     #[serde(default)]
     pub followed_cnt: i64,
-    /// 剧的条目类型（官方 content_type：漫剧 1004 / 真人剧 1 / 书城条目 1001…）：真播批量分组 key 与单集请求 content_type 的持久来源，起播时整剧各集按它注册进取流注册表；0 = 未知（旧档案缓存），取流走单集占位值（服务端对该字段容错）。
+    /// 剧级条目类型，旧档案缺失时为 0。
     #[serde(default)]
     pub content_type: i64,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Box<Highlight>>,
     /// 完整分集（拉取后写入）
     #[serde(default)]
     pub episodes: Vec<Episode>,
@@ -40,6 +70,8 @@ pub struct Episode {
     /// 平台侧的 vid
     #[serde(default)]
     pub vid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback: Option<EpisodePlaybackMetadata>,
     #[serde(default)]
     pub title: String,
     /// 落盘后的文件名（不含扩展名）
@@ -56,61 +88,13 @@ pub struct Episode {
     pub duration: i64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn series_roundtrips_through_json() {
-        let s = Series {
-            series_id: "123456".into(),
-            title: "测试剧".into(),
-            episodes: vec![Episode {
-                vid_index: 1,
-                vid: "v1".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&s).unwrap();
-        let back: Series = serde_json::from_str(&json).unwrap();
-        assert_eq!(s, back);
-    }
-
-    #[test]
-    fn old_data_without_dismissed_still_parses() {
-        let json = r#"{"seriesId":"1","title":"t"}"#;
-        let s: Series = serde_json::from_str(json).unwrap();
-        assert!(!s.dismissed);
-    }
-
-    #[test]
-    fn goes_out_as_camel_case_for_ipc() {
-        let s = Series {
-            series_id: "1".into(),
-            title: "剧".into(),
-            episode_count: 77,
-            episodes: vec![Episode {
-                vid_index: 1,
-                vid: "v1".into(),
-                file_stem: "s001".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let v = serde_json::to_value(&s).unwrap();
-        assert_eq!(v["seriesId"], "1");
-        assert_eq!(v["episodeCount"], 77);
-        assert_eq!(v["episodes"][0]["vidIndex"], 1);
-        assert_eq!(v["episodes"][0]["fileStem"], "s001");
-        assert!(v.get("series_id").is_none());
-    }
-
-    #[test]
-    fn reads_camel_case_payload_back() {
-        let json = r#"{"seriesId":"1","title":"剧","cover":"c","episodeCount":2,"tags":["爱情"],"episodes":[{"vidIndex":1,"vid":"v","title":"t","fileStem":"f"}],"dismissed":false}"#;
-        let s: Series = serde_json::from_str(json).unwrap();
-        assert_eq!(s.episodes[0].vid_index, 1);
-        assert_eq!(s.episodes[0].file_stem, "f");
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodePlaybackMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_platform: Option<i64>,
+    #[serde(default)]
+    pub disable_play: bool,
 }

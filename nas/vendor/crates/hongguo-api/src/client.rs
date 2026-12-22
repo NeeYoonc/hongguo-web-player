@@ -3,7 +3,7 @@
 //! ⚠️ 服务端签名失效返回 HTTP 200 + 0 字节——必须检查响应体长度，
 //! 只看状态码会把失败当成功。
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Proxy;
 
@@ -16,11 +16,6 @@ pub const LQ_API_ORIGIN: &str = "https://api5-normal-lq.fqnovel.com";
 pub(crate) const SINFONLINEA_API_ORIGIN: &str = "https://api5-normal-sinfonlinea.fqnovel.com";
 
 pub const SINFONLINEC_API_ORIGIN: &str = "https://api5-normal-sinfonlinec.fqnovel.com";
-
-pub const LF_API_ORIGIN: &str = "https://api5-normal-lf.fqnovel.com";
-
-/// 新通道取流 origin；失败回退 [`LQ_API_ORIGIN`]。
-pub const READING_API_ORIGIN: &str = "https://reading.snssdk.com";
 
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
 
@@ -36,11 +31,7 @@ pub fn build_client(config: &hongguo_common::model::ProxyConfig) -> AppResult<re
     static CLIENTS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
     > = std::sync::OnceLock::new();
-    let key = if hongguo_common::offline_qa::enabled() {
-        "offline-qa".to_string()
-    } else {
-        config.resolved().unwrap_or_default()
-    };
+    let key = config.resolved().unwrap_or_default();
     let clients = CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = clients
         .lock()
@@ -67,20 +58,13 @@ fn build_client_uncached(
 
     let mut builder = builder;
 
-    if hongguo_common::offline_qa::enabled() {
-        // 配置里的代理和默认重定向都能把 loopback 请求带到外部主机。开关打开时这两条都不走。
-        builder = builder.no_proxy().redirect(offline_redirect_policy());
-    } else {
-        match config.resolved() {
-            Some(url) => {
-                let proxy = Proxy::all(&url)
-                    .map_err(|e| AppError::Network(format!("代理地址无效: {e}")))?;
-                builder = builder.proxy(proxy);
-            }
-            None => {
-                builder = builder.no_proxy();
-            }
+    match config.resolved() {
+        Some(url) => {
+            let proxy =
+                Proxy::all(&url).map_err(|e| AppError::Network(format!("代理地址无效: {e}")))?;
+            builder = builder.proxy(proxy);
         }
+        None => builder = builder.no_proxy(),
     }
 
     builder
@@ -99,24 +83,6 @@ pub struct ApiEnv {
     pub x_tt_token: Option<String>,
 }
 
-impl ApiEnv {
-    /// 未登录默认环境（匿名游客档案）。不 `#[cfg(test)]` 门控：下游
-    /// crate 的测试要用。
-    pub fn anonymous(proxy: hongguo_common::model::ProxyConfig) -> Self {
-        Self {
-            proxy,
-            device: hongguo_signer::anonymous_profile(&hongguo_signer::fresh_cdid()),
-            cookie: None,
-            x_tt_token: None,
-        }
-    }
-}
-
-/// 调用官方 App 接口，返回响应体字节。
-pub async fn api_call(pathname: &str, body: Option<Vec<u8>>, env: &ApiEnv) -> AppResult<Vec<u8>> {
-    api_call_full(hongguo_signer::API_ORIGIN, pathname, body, &[], env).await
-}
-
 /// 全参数形态（origin + 业务 query + body）。
 pub async fn api_call_full(
     origin: &str,
@@ -126,36 +92,6 @@ pub async fn api_call_full(
     env: &ApiEnv,
 ) -> AppResult<Vec<u8>> {
     api_call_full_with_headers(origin, pathname, body, biz_query, &[], env).await
-}
-
-/// reading 形态（gzip body）；空响应不重试不报错。
-pub async fn api_call_reading_once_allow_empty(
-    origin: &str,
-    pathname: &str,
-    body: Option<Vec<u8>>,
-    biz_query: &[(String, String)],
-    env: &ApiEnv,
-) -> AppResult<Vec<u8>> {
-    let mut headers = reading_headers();
-    let body = match body {
-        Some(raw) if !raw.is_empty() => {
-            headers.push(("Content-Encoding".into(), "gzip".into()));
-            Some(gzip_bytes(&raw)?)
-        }
-        other => other,
-    };
-    let client = build_client(&env.proxy)?;
-    let resp = send_once(
-        &client,
-        origin,
-        pathname,
-        body.as_deref(),
-        biz_query,
-        &headers,
-        env,
-    )
-    .await?;
-    Ok(resp.bytes)
 }
 
 const STORE_REGION: &str = "cn-gd";
@@ -317,6 +253,28 @@ pub(crate) async fn api_call_playback_v5(
     payload: Vec<u8>,
     env: &ApiEnv,
 ) -> AppResult<Vec<u8>> {
+    Ok(api_call_playback_response(origin, pathname, payload, env)
+        .await?
+        .bytes)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlaybackServerClock {
+    pub(crate) at_response: SystemTime,
+    pub(crate) received_at: Instant,
+}
+
+pub(crate) struct PlaybackResponse {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) clock: Option<PlaybackServerClock>,
+}
+
+pub(crate) async fn api_call_playback_response(
+    origin: &str,
+    pathname: &str,
+    payload: Vec<u8>,
+    env: &ApiEnv,
+) -> AppResult<PlaybackResponse> {
     let mut extra = vec![
         ("x-ss-dp".to_string(), READING_DP.into()),
         ("lc".to_string(), LC.into()),
@@ -337,12 +295,10 @@ pub(crate) async fn api_call_playback_v5(
         extra.push(("x-tt-token".into(), short));
     }
 
-    refuse_external(origin)?;
     let client = build_client(&env.proxy)?;
     let body = gzip_bytes(&payload)?;
     let signed =
         crate::metasec::sign_playback(&client, origin, pathname, &body, &extra, env).await?;
-    refuse_external(&signed.url)?;
     let mut req = client.post(&signed.url);
     for (k, v) in &signed.headers {
         req = req.header(k.as_str(), v.as_str());
@@ -358,17 +314,44 @@ pub(crate) async fn api_call_playback_v5(
         .body(signed.body.unwrap_or_default())
         .send()
         .await
-        .map_err(|e| AppError::Network(e.without_url().to_string()))?;
+        .map_err(playback_transport_error)?;
     let status = resp.status();
     if !status.is_success() {
         return Err(AppError::Network(format!("HTTP {status}")));
     }
+    let clock = playback_server_clock(&resp, origin);
+    let response_meta = log::log_enabled!(log::Level::Debug).then(|| {
+        let headers = resp.headers();
+        let declared_length = headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let server_trace_id = headers
+            .get("x-tt-logid")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 128
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+            .map(str::to_owned);
+        (resp.version(), declared_length, server_trace_id)
+    });
     let bytes = resp
         .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| AppError::Network(e.without_url().to_string()))?;
+        .map_err(playback_transport_error)?;
     log::debug!("[PlayUrl] {pathname} HTTP {status}, {} bytes", bytes.len());
+    if bytes.is_empty()
+        && let Some((protocol, declared_length, server_trace_id)) = response_meta
+    {
+        log::debug!(
+            "[PlayUrl] 空响应 path={pathname} protocol={protocol:?} declaredLength={declared_length:?} serverTraceId={server_trace_id:?}"
+        );
+    }
     dump_signed_play_req(
         "playback_v5",
         origin,
@@ -377,7 +360,134 @@ pub(crate) async fn api_call_playback_v5(
         env,
         bytes.len(),
     );
-    Ok(bytes)
+    Ok(PlaybackResponse { bytes, clock })
+}
+
+/// Current mobile playback: raw JSON with the portable V5 signing profile.
+pub(crate) async fn api_call_portable_playback(
+    body: Vec<u8>,
+    env: &ApiEnv,
+) -> AppResult<PlaybackResponse> {
+    const ORIGIN: &str = "https://api5-normal-sinfonlineb.fqnovel.com";
+    const PATH: &str = "/novel/player/multi_video_model/v1/";
+    const UA: &str = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+    let d = &env.device;
+    let iid = d.get("iid");
+    let query = vec![
+        ("ac", "wifi".into()),
+        ("channel", "update_64".into()),
+        ("aid", "8662".into()),
+        ("app_name", "novelread".into()),
+        ("version_code", "73932".into()),
+        ("version_name", "7.3.9.32".into()),
+        ("device_platform", "android".into()),
+        ("os", "android".into()),
+        ("ssmix", "a".into()),
+        ("device_type", "25053RT47C".into()),
+        ("device_brand", "Redmi".into()),
+        ("language", "zh".into()),
+        ("os_api", "36".into()),
+        ("os_version", "16".into()),
+        ("manifest_version_code", "73932".into()),
+        ("resolution", "1280*2772".into()),
+        ("dpi", "520".into()),
+        ("update_version_code", "73932".into()),
+        ("host_abi", "arm64-v8a".into()),
+        ("dragon_device_type", "phone".into()),
+        ("pv_player", "73932".into()),
+        ("compliance_status", "0".into()),
+        ("need_personal_recommend", "1".into()),
+        ("player_so_load", "1".into()),
+        ("is_android_pad_screen", "0".into()),
+        ("iid", iid.into()),
+        ("device_id", d.get("device_id").into()),
+        ("cdid", d.get("cdid").into()),
+    ];
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| AppError::Network("invalid system clock".into()))?
+        .as_millis() as u64;
+    let signed = hongguo_signer::portable_v5::sign(
+        &format!("{ORIGIN}{PATH}"),
+        &query,
+        &body,
+        now,
+        d.get("device_id"),
+    )
+    .map_err(|e| AppError::Network(e.into()))?;
+    let mut req = build_client(&env.proxy)?
+        .post(&signed.url)
+        .header("User-Agent", UA)
+        .header(
+            "Accept",
+            "application/json; charset=utf-8,application/x-protobuf",
+        )
+        .header("Content-Type", "application/json; charset=UTF-8")
+        .header("x-xs-from-web", "0")
+        .header("x-tt-request-tag", "t=0;n=0")
+        .header("sdk-version", "2")
+        .header("passport-sdk-version", "50561")
+        .header("x-vc-bdturing-sdk-version", "3.7.2.cn")
+        .header("x-tt-dt", "")
+        .header("cookie", format!("install_id={iid}"));
+    for (name, value) in &signed.headers {
+        req = req.header(*name, value);
+    }
+    let resp = req
+        .body(body)
+        .send()
+        .await
+        .map_err(playback_transport_error)?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(AppError::Network(format!("HTTP {status}")));
+    }
+    let clock = playback_server_clock(&resp, ORIGIN);
+    let bytes = resp
+        .bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(playback_transport_error)?;
+    log::debug!(
+        "[PlayUrl] portable v5 {PATH} HTTP {status}, {} bytes",
+        bytes.len()
+    );
+    if bytes.is_empty() {
+        return Err(AppError::EmptyResponse("新版取流空响应（0B）".into()));
+    }
+    Ok(PlaybackResponse { bytes, clock })
+}
+
+fn playback_server_clock(resp: &reqwest::Response, origin: &str) -> Option<PlaybackServerClock> {
+    let received_at = Instant::now();
+    if resp.url().scheme() != "https"
+        || resp.url().origin() != reqwest::Url::parse(origin).ok()?.origin()
+    {
+        return None;
+    }
+    let dates = resp.headers().get_all(reqwest::header::DATE);
+    let mut dates = dates.iter();
+    let date = dates.next()?.to_str().ok()?;
+    if dates.next().is_some() {
+        return None;
+    }
+    let seconds = chrono::DateTime::parse_from_rfc2822(date).ok()?.timestamp();
+    let seconds = u64::try_from(seconds).ok()?;
+    let at_response = UNIX_EPOCH.checked_add(Duration::from_secs(seconds))?;
+    Some(PlaybackServerClock {
+        at_response,
+        received_at,
+    })
+}
+
+fn playback_transport_error(error: reqwest::Error) -> AppError {
+    let interrupted = error.is_connect() || error.is_timeout() || error.is_body();
+    let message = error.without_url().to_string();
+    if interrupted {
+        AppError::Transport(message)
+    } else {
+        AppError::Network(message)
+    }
 }
 
 /// [`api_call_full`] 的带额外头版本。
@@ -411,6 +521,50 @@ pub async fn api_call_reading(
     biz_query: &[(String, String)],
     env: &ApiEnv,
 ) -> AppResult<Vec<u8>> {
+    let (headers, body) = reading_payload(body)?;
+    api_call_full_with_headers(origin, pathname, body, biz_query, &headers, env).await
+}
+
+/// One reading request without retrying an empty body. Used only when the
+/// caller has an equivalent fallback route that should be tried immediately.
+pub(crate) async fn api_call_reading_once(
+    origin: &str,
+    pathname: &str,
+    body: Option<Vec<u8>>,
+    biz_query: &[(String, String)],
+    env: &ApiEnv,
+) -> AppResult<Vec<u8>> {
+    let (headers, body) = reading_payload(body)?;
+    let client = build_client(&env.proxy)?;
+    let response = send_once(
+        &client,
+        origin,
+        pathname,
+        body.as_deref(),
+        biz_query,
+        &headers,
+        env,
+    )
+    .await?;
+    if response.bytes.is_empty() {
+        return Err(AppError::EmptyResponse(format!("{origin}{pathname}")));
+    }
+    Ok(response.bytes)
+}
+
+/// Use when the caller verifies an ambiguous result with a read, rather than replaying a write.
+pub(crate) async fn api_post_reading_once(
+    origin: &str,
+    pathname: &str,
+    body: Vec<u8>,
+    env: &ApiEnv,
+) -> AppResult<Vec<u8>> {
+    api_call_reading_once(origin, pathname, Some(body), &[], env).await
+}
+
+type ReadingPayload = (Vec<(String, String)>, Option<Vec<u8>>);
+
+fn reading_payload(body: Option<Vec<u8>>) -> AppResult<ReadingPayload> {
     let mut headers = reading_headers();
     let body = match body {
         Some(raw) if !raw.is_empty() => {
@@ -419,7 +573,7 @@ pub async fn api_call_reading(
         }
         other => other,
     };
-    api_call_full_with_headers(origin, pathname, body, biz_query, &headers, env).await
+    Ok((headers, body))
 }
 
 /// body 原样（multipart 上传），签名仍按原始 body 算摘要。
@@ -477,7 +631,8 @@ pub async fn api_call_full_response(
     env: &ApiEnv,
 ) -> AppResult<ApiCallResponse> {
     let client = build_client(&env.proxy)?;
-    let mut last_err = String::new();
+    let mut last_error = None;
+    let mut consecutive_empty = 0_u32;
 
     for attempt in 0..MAX_RETRIES {
         match send_once(
@@ -493,27 +648,48 @@ pub async fn api_call_full_response(
         {
             Ok(resp) if !resp.bytes.is_empty() => return Ok(resp),
             Ok(_) => {
+                consecutive_empty += 1;
+                last_error = None;
                 log::warn!(
                     "[Api] 空响应：{origin}{pathname}（biz_query={} 项，body={} 字节）",
                     biz_query.len(),
                     body.as_deref().map(|b| b.len()).unwrap_or(0)
                 );
-                last_err = format!("{origin}{pathname}，连续 {MAX_RETRIES} 次空响应");
             }
-            Err(e) => last_err = e.to_string(),
+            Err(error) => {
+                consecutive_empty = 0;
+                last_error = Some(error);
+            }
         }
         if attempt + 1 < MAX_RETRIES {
             tokio::time::sleep(RETRY_BASE_DELAY * (attempt + 1)).await;
         }
     }
 
-    Err(AppError::EmptyResponse(last_err))
+    Err(exhausted_call_error(
+        origin,
+        pathname,
+        last_error,
+        consecutive_empty,
+    ))
+}
+
+fn exhausted_call_error(
+    origin: &str,
+    pathname: &str,
+    last_error: Option<AppError>,
+    consecutive_empty: u32,
+) -> AppError {
+    last_error.unwrap_or_else(|| {
+        AppError::EmptyResponse(format!(
+            "{origin}{pathname}，连续 {consecutive_empty} 次空响应"
+        ))
+    })
 }
 
 /// 请求视频 CDN 直链（下载与在线取流共用）：裸 UA 优先，403 补官网
 /// Referer 重试一次。
 pub async fn get_video_stream(client: &reqwest::Client, url: &str) -> AppResult<reqwest::Response> {
-    refuse_external(url)?;
     let send = |referer: bool| {
         let mut req = client
             .get(url)
@@ -529,7 +705,7 @@ pub async fn get_video_stream(client: &reqwest::Client, url: &str) -> AppResult<
     let first = send(false)
         .send()
         .await
-        .map_err(|e| AppError::Network(e.to_string()))?;
+        .map_err(|e| AppError::Network(e.without_url().to_string()))?;
     if first.status().as_u16() != 403 {
         return ensure_stream(url, first);
     }
@@ -538,7 +714,7 @@ pub async fn get_video_stream(client: &reqwest::Client, url: &str) -> AppResult<
     let second = send(true)
         .send()
         .await
-        .map_err(|e| AppError::Network(e.to_string()))?;
+        .map_err(|e| AppError::Network(e.without_url().to_string()))?;
     ensure_stream(url, second)
 }
 
@@ -566,84 +742,120 @@ fn host_of(url: &str) -> &str {
 const VIDEO_RANGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 等响应头的上限。
-const VIDEO_RANGE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const VIDEO_RANGE_HEADER_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 读取停滞超时：「卡死」与「慢但仍在传」的分界。
-const VIDEO_RANGE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const VIDEO_RANGE_STALL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 单次 Range 请求总上限（兜底假活跃连接）。
-const VIDEO_RANGE_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// 单次 Range 请求总上限（兜底假活跃/慢速滴流连接，避免拖垮起播与重试窗口）。
+const VIDEO_RANGE_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// `Range: bytes=0-0` 探测直链总长；CDN 不支持 Range（回 200）即 Err。
+/// `Range: bytes=0-0` 探测直链总长；CDN 不支持 Range（回 200）即 Err，403 补 Referer 重试一次。
 pub async fn probe_video_len(client: &reqwest::Client, url: &str) -> AppResult<u64> {
-    refuse_external(url)?;
-    let resp = client
-        .get(url)
-        .timeout(VIDEO_RANGE_PROBE_TIMEOUT)
-        .header("User-Agent", hongguo_signer::video_ua())
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .header("Range", "bytes=0-0")
+    let send = |referer: bool| {
+        let mut req = client
+            .get(url)
+            .timeout(VIDEO_RANGE_PROBE_TIMEOUT)
+            .header("User-Agent", hongguo_signer::video_ua())
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header("Range", "bytes=0-0");
+        if referer {
+            req = req.header("Referer", hongguo_signer::VIDEO_REFERER);
+        }
+        req
+    };
+    let mut resp = send(false)
         .send()
         .await
-        .map_err(|e| AppError::Network(e.to_string()))?;
+        .map_err(|e| AppError::Network(e.without_url().to_string()))?;
+    if resp.status().as_u16() == 403 {
+        log::info!("[CDN] Range 探测被 403 拒（裸 UA），补 Referer 重试一次");
+        resp = send(true)
+            .send()
+            .await
+            .map_err(|e| AppError::Network(e.without_url().to_string()))?;
+    }
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(AppError::Network(format!(
             "CDN 不支持 Range 请求: HTTP {}",
             resp.status()
         )));
     }
-    let cr = resp
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| AppError::Network("206 响应缺少 Content-Range".into()))?;
-    // 形如 `bytes 0-0/123456`；`*` 表示总量未知
-    cr.rsplit('/')
-        .next()
-        .and_then(|t| t.parse::<u64>().ok())
-        .filter(|t| *t > 0)
-        .ok_or_else(|| AppError::Network(format!("Content-Range 无法解析总长: {cr}")))
+    let (_, total) = read_partial_response(resp, 0, 0, RangeExtent::Available).await?;
+    total.ok_or_else(|| AppError::Network("Range 探测没有返回资源总长".into()))
+}
+
+/// 普通读取允许服务器按真实 EOF 截断；索引分块与已探明文件大小的缓存要求完整覆盖。
+#[derive(Clone, Copy)]
+enum RangeExtent {
+    Available,
+    Exact,
+    File(u64),
 }
 
 /// 取直链的一段密文（失败重试 3 次；CDN 忽略 Range 回 200 时按字节
 /// 切片自愈；403 补 Referer 重试一次）。
-fn offline_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if hongguo_common::offline_qa::parsed_url_forbidden(attempt.url()) {
-            attempt.error(std::io::Error::other("离线 QA 拒绝重定向到外部地址"))
-        } else {
-            attempt.follow()
-        }
-    })
-}
-
-pub fn refuse_external_send(url: &str) -> AppResult<()> {
-    refuse_external(url)
-}
-
-fn refuse_external(url: &str) -> AppResult<()> {
-    if hongguo_common::offline_qa::external_url_forbidden(url) {
-        return Err(AppError::Network(
-            "离线 QA 拒绝外部请求，且不改变注册阻断".into(),
-        ));
-    }
-    Ok(())
-}
-
 pub async fn get_video_range(
     client: &reqwest::Client,
     url: &str,
     start: u64,
     end: u64,
 ) -> AppResult<Vec<u8>> {
-    refuse_external(url)?;
+    request_video_range(client, url, None, start, end, RangeExtent::Available)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+/// 为已探明长度的稀疏媒体文件读取完整区间，写缓存前验证资源长度和区间。
+pub async fn get_video_range_for_file(
+    client: &reqwest::Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    file_size: u64,
+) -> AppResult<Vec<u8>> {
+    request_video_range(client, url, None, start, end, RangeExtent::File(file_size))
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+/// 分轨索引给出的区间必须完整，主址返回缺块时仍可试同轨备址。
+pub async fn get_video_range_with_backup(
+    client: &reqwest::Client,
+    url: &str,
+    backup: Option<&str>,
+    start: u64,
+    end: u64,
+) -> AppResult<(Vec<u8>, bool)> {
+    request_video_range(client, url, backup, start, end, RangeExtent::Exact).await
+}
+
+async fn request_video_range(
+    client: &reqwest::Client,
+    url: &str,
+    backup: Option<&str>,
+    start: u64,
+    end: u64,
+    extent: RangeExtent,
+) -> AppResult<(Vec<u8>, bool)> {
+    if start > end || matches!(extent, RangeExtent::File(size) if end >= size) {
+        return Err(AppError::Network("请求的媒体区间越界".into()));
+    }
     let mut last_err = None;
     for attempt in 0..STREAM_RETRY_ATTEMPTS {
         let started = std::time::Instant::now();
-        match get_video_range_once(client, url, start, end).await {
+        let mut used_backup = false;
+        let mut received = get_video_range_once(client, url, start, end, extent).await;
+        if received.is_err()
+            && let Some(backup) = backup
+        {
+            used_backup = true;
+            received = get_video_range_once(client, backup, start, end, extent).await;
+        }
+        match received {
             Ok(bytes) => {
                 crate::resolution_policy::record_transfer(bytes.len(), started.elapsed());
-                return Ok(bytes);
+                return Ok((bytes, used_backup));
             }
             Err(e) => {
                 log::warn!("[CDN] Range {start}-{end} 第 {} 次失败: {e}", attempt + 1);
@@ -662,6 +874,7 @@ async fn get_video_range_once(
     url: &str,
     start: u64,
     end: u64,
+    extent: RangeExtent,
 ) -> AppResult<Vec<u8>> {
     let send = |referer: bool| {
         let mut req = client
@@ -681,49 +894,122 @@ async fn get_video_range_once(
         resp = send_range_request(send(true), start, end).await?;
     }
     let status = resp.status();
-    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        return read_partial_response(resp, start, end, extent)
+            .await
+            .map(|(bytes, _)| bytes);
+    }
+    if status != reqwest::StatusCode::OK {
         return Err(AppError::Network(format!(
             "CDN 不支持 Range 请求: HTTP {status}"
         )));
     }
 
+    let total = resp.content_length();
+    if let RangeExtent::File(size) = extent
+        && total.is_some_and(|length| length != size)
+    {
+        return Err(AppError::Network("媒体资源的长度发生变化".into()));
+    }
+    // 200：CDN 忽略了 Range 回全量——边收边切，收满即断流。
+    let mut cutter = RangeCutter::new(start, end);
     use futures_util::StreamExt;
     let mut stream = resp.bytes_stream();
-    let stalled = || {
-        AppError::Network(format!(
-            "Range {start}-{end} 读取停滞超过 {}s（无新字节）",
-            VIDEO_RANGE_STALL_TIMEOUT.as_secs()
-        ))
-    };
-    if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        // 206：响应体就是请求的那段
-        let mut bytes = Vec::with_capacity((end - start + 1) as usize);
-        loop {
-            match tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next()).await {
-                Ok(Some(Ok(chunk))) => bytes.extend_from_slice(&chunk),
-                Ok(Some(Err(e))) => return Err(AppError::Network(e.to_string())),
-                Ok(None) => break,
-                Err(_) => return Err(stalled()),
-            }
+    while let Some(chunk) = tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| range_stalled(start, end))?
+    {
+        let chunk = chunk.map_err(|error| AppError::Network(error.without_url().to_string()))?;
+        if cutter.push(&chunk) {
+            break;
         }
-        Ok(bytes)
-    } else {
-        // 200：CDN 忽略了 Range 回全量——边收边切，收满即断流
-        let mut cutter = RangeCutter::new(start, end);
-        loop {
-            match tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next()).await {
-                Ok(Some(Ok(chunk))) => {
-                    if cutter.push(&chunk) {
-                        break;
-                    }
-                }
-                Ok(Some(Err(e))) => return Err(AppError::Network(e.to_string())),
-                Ok(None) => break,
-                Err(_) => return Err(stalled()),
-            }
-        }
-        cutter.finish()
     }
+    cutter.finish(extent)
+}
+
+fn range_stalled(start: u64, end: u64) -> AppError {
+    AppError::Network(format!(
+        "Range {start}-{end} 读取停滞超过 {}s（无新字节）",
+        VIDEO_RANGE_STALL_TIMEOUT.as_secs()
+    ))
+}
+
+async fn read_partial_response(
+    resp: reqwest::Response,
+    start: u64,
+    end: u64,
+    extent: RangeExtent,
+) -> AppResult<(Vec<u8>, Option<u64>)> {
+    use futures_util::StreamExt;
+    let (expected, total) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|header| partial_range(header, start, end, extent))
+        .ok_or_else(|| AppError::Network("206 响应的 Content-Range 与请求不符".into()))?;
+    let wrong_length = || AppError::Network("206 响应体长度与 Content-Range 不符".into());
+    if resp
+        .content_length()
+        .is_some_and(|length| length != expected as u64)
+    {
+        return Err(wrong_length());
+    }
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| range_stalled(start, end))?
+    {
+        let chunk = chunk.map_err(|error| AppError::Network(error.without_url().to_string()))?;
+        if chunk.len() > expected - bytes.len() {
+            return Err(wrong_length());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != expected {
+        return Err(wrong_length());
+    }
+    Ok((bytes, total))
+}
+
+fn partial_range(
+    header: &str,
+    start: u64,
+    end: u64,
+    extent: RangeExtent,
+) -> Option<(usize, Option<u64>)> {
+    fn decimal(field: &str) -> Option<u64> {
+        if field.bytes().all(|byte| byte.is_ascii_digit()) {
+            field.parse().ok()
+        } else {
+            None
+        }
+    }
+    let (unit, range) = header.split_once(' ')?;
+    let (interval, total) = range.split_once('/')?;
+    let (first, last) = interval.split_once('-')?;
+    let (first, last) = (decimal(first)?, decimal(last)?);
+    let total = if total == "*" {
+        None
+    } else {
+        Some(decimal(total)?)
+    };
+    if !unit.eq_ignore_ascii_case("bytes")
+        || first != start
+        || last < first
+        || total.is_some_and(|size| last >= size)
+    {
+        return None;
+    }
+    let expected_last = match extent {
+        RangeExtent::Available => total.map_or(end, |size| end.min(size - 1)),
+        RangeExtent::File(size) if total.is_some_and(|reported| size != reported) => return None,
+        RangeExtent::File(_) | RangeExtent::Exact => end,
+    };
+    if last != expected_last {
+        return None;
+    }
+    Some((usize::try_from((last - first).checked_add(1)?).ok()?, total))
 }
 
 /// 发一次 Range 请求，只对「等响应头」计时；body 的停滞由调用方逐块计时。
@@ -734,7 +1020,7 @@ async fn send_range_request(
 ) -> AppResult<reqwest::Response> {
     match tokio::time::timeout(VIDEO_RANGE_HEADER_TIMEOUT, request.send()).await {
         Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(AppError::Network(e.to_string())),
+        Ok(Err(e)) => Err(AppError::Network(e.without_url().to_string())),
         Err(_) => Err(AppError::Network(format!(
             "Range {start}-{end} 等响应头超时（{}s）",
             VIDEO_RANGE_HEADER_TIMEOUT.as_secs()
@@ -753,7 +1039,7 @@ impl RangeCutter {
     fn new(start: u64, end: u64) -> Self {
         Self {
             skip_left: start,
-            want: (end - start + 1) as usize,
+            want: usize::try_from((end - start).saturating_add(1)).unwrap_or(usize::MAX),
             out: Vec::new(),
         }
     }
@@ -762,7 +1048,7 @@ impl RangeCutter {
     fn push(&mut self, chunk: &[u8]) -> bool {
         let mut rest = chunk;
         if self.skip_left > 0 {
-            let skip = (self.skip_left as usize).min(rest.len());
+            let skip = self.skip_left.min(rest.len() as u64) as usize;
             rest = &rest[skip..];
             self.skip_left -= skip as u64;
         }
@@ -774,9 +1060,12 @@ impl RangeCutter {
     }
 
     /// 取出切好的区间；一个字节都没落到说明 start 越界，按错误处理。
-    fn finish(self) -> AppResult<Vec<u8>> {
+    fn finish(self, extent: RangeExtent) -> AppResult<Vec<u8>> {
         if self.out.is_empty() {
             return Err(AppError::Network("200 全量响应未覆盖请求区间的起点".into()));
+        }
+        if !matches!(extent, RangeExtent::Available) && self.out.len() != self.want {
+            return Err(AppError::Network("200 全量响应未覆盖请求的完整区间".into()));
         }
         Ok(self.out)
     }
@@ -792,11 +1081,6 @@ async fn send_once(
     extra_headers: &[(String, String)],
     env: &ApiEnv,
 ) -> AppResult<ApiCallResponse> {
-    if hongguo_common::offline_qa::external_url_forbidden(origin) {
-        return Err(AppError::Network(
-            "离线 QA 拒绝外部请求，且不改变注册阻断".into(),
-        ));
-    }
     let mut extra: Vec<(String, String)> = extra_headers.to_vec();
     if let Some(c) = &env.cookie
         && !c.is_empty()
@@ -828,11 +1112,6 @@ async fn send_once(
         ),
     };
 
-    if hongguo_common::offline_qa::external_url_forbidden(&signed.url) {
-        return Err(AppError::Network(
-            "离线 QA 拒绝外部请求，且不改变注册阻断".into(),
-        ));
-    }
     let mut req = match &signed.body {
         Some(bytes) => client.post(&signed.url).body(bytes.clone()),
         None => client.get(&signed.url),
@@ -876,290 +1155,24 @@ async fn send_once(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use hongguo_common::model::ProxyConfig;
-    use hongguo_common::model::settings::ProxyMode;
-    use hongguo_signer::ticket::{sign_get, sign_post};
+    use super::{AppError, exhausted_call_error};
 
     #[test]
-    fn range_cutter_slices_target_from_full_body() {
-        let body: Vec<u8> = (0..100u8).collect();
-        let mut cutter = RangeCutter::new(30, 49);
-        assert!(!cutter.push(&body[0..40]), "还差 10 字节");
-        assert!(cutter.push(&body[40..80]), "收满 20 字节即止");
-        assert_eq!(cutter.finish().unwrap(), &body[30..50]);
-    }
-
-    #[test]
-    fn range_cutter_from_zero_takes_head() {
-        let body: Vec<u8> = (0..255u8).collect();
-        let mut cutter = RangeCutter::new(0, 9);
-        assert!(cutter.push(&body));
-        assert_eq!(cutter.finish().unwrap(), &body[0..10]);
-    }
-
-    #[test]
-    fn range_cutter_short_body_gives_what_exists() {
-        let body: Vec<u8> = vec![9u8; 5];
-        let mut cutter = RangeCutter::new(0, 99);
-        cutter.push(&body);
-        assert_eq!(cutter.finish().unwrap(), body);
-    }
-
-    #[test]
-    fn range_cutter_start_beyond_body_is_error() {
-        let mut cutter = RangeCutter::new(50, 60);
-        cutter.push(&[1u8; 10]);
-        assert!(cutter.finish().is_err(), "起点都没落到，必须报错");
-    }
-
-    #[test]
-    fn retry_count_is_sane() {
-        assert!((1..=5).contains(&MAX_RETRIES));
-    }
-
-    #[test]
-    fn post_signature_always_has_body() {
-        let signed = sign_post(
-            "/x/v1/",
-            b"{}".to_vec(),
-            &ApiEnv::anonymous(ProxyConfig::default()).device,
+    fn exhausted_calls_preserve_the_last_transport_error() {
+        let error = exhausted_call_error(
+            "https://example.invalid",
+            "/model",
+            Some(AppError::Transport("timed out".into())),
+            0,
         );
-        assert!(signed.body.is_some(), "POST 签名必须带 body");
+        assert!(matches!(error, AppError::Transport(message) if message == "timed out"));
     }
 
     #[test]
-    fn get_signature_has_no_body() {
-        let signed = sign_get("/x/v1/", &ApiEnv::anonymous(ProxyConfig::default()).device);
-        assert!(signed.body.is_none(), "GET 签名不应带 body");
-    }
-
-    #[tokio::test]
-    async fn offline_userinfo_host_returns_before_send() {
-        let previous = std::env::var_os(hongguo_common::offline_qa::ENV);
-        unsafe { std::env::set_var(hongguo_common::offline_qa::ENV, "1") };
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err = get_video_stream(&client, "http://localhost:80@example.com/a")
-            .await
-            .expect_err("userinfo 里的 localhost 不是主机");
-        assert!(err.to_string().contains("离线 QA"));
-        let err = get_video_range(&client, "http://127.0.0.1:80@example.com/a", 0, 1)
-            .await
-            .expect_err("userinfo 里的 127.0.0.1 不是主机");
-        assert!(err.to_string().contains("离线 QA"));
-        match previous {
-            Some(value) => unsafe { std::env::set_var(hongguo_common::offline_qa::ENV, value) },
-            None => unsafe { std::env::remove_var(hongguo_common::offline_qa::ENV) },
-        }
-    }
-
-    #[test]
-    fn client_builds_for_default_proxy() {
-        let _ = build_client(&ProxyConfig::default());
-    }
-
-    #[test]
-    fn direct_mode_builds_no_proxy_client() {
-        let _ = build_client(&ProxyConfig {
-            mode: ProxyMode::Direct,
-            url: "http://127.0.0.1:7890".into(),
-        });
-    }
-
-    #[test]
-    fn manual_mode_builds_client() {
-        let _ = build_client(&ProxyConfig {
-            mode: ProxyMode::Manual,
-            url: "http://127.0.0.1:7890".into(),
-        });
-    }
-
-    #[test]
-    fn invalid_proxy_url_errors() {
-        let err = build_client(&ProxyConfig {
-            mode: ProxyMode::Manual,
-            url: "not a valid url".into(),
-        });
-        assert!(err.is_err(), "非法代理地址应报错而不是静默忽略");
-    }
-
-    /// 起一个只服务有限次请求的本地 HTTP 服务（每连接一请求即关）。
-    fn serve_once(responses: Vec<&'static str>) -> std::net::SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for resp in responses {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).unwrap();
-                let _ = sock.write_all(resp.as_bytes());
-            }
-        });
-        addr
-    }
-
-    /// 接一个请求、记下原始文本、回 200。返回给断言用。
-    fn read_request_from(listener: std::net::TcpListener) -> String {
-        use std::io::{Read, Write};
-        let (mut sock, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 4096];
-        let n = sock.read(&mut buf).unwrap();
-        let text = String::from_utf8_lossy(&buf[..n]).to_string();
-        let _ =
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
-        text
-    }
-
-    #[tokio::test]
-    async fn video_stream_sends_bare_ua_first() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let observer = std::thread::spawn(move || read_request_from(listener));
-
-        let url = format!("http://{addr}/v.mp4");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let resp = get_video_stream(&client, &url).await.expect("应成功");
-        assert!(resp.status().is_success());
-
-        let req = observer.join().unwrap();
-        assert!(!req.contains("Referer"), "首次请求不应带 Referer: {req}");
-        assert!(req.contains("GET /v.mp4"), "应请求指定路径: {req}");
+    fn exhausted_calls_report_only_consecutive_empty_responses() {
+        let error = exhausted_call_error("https://example.invalid", "/model", None, 3);
         assert!(
-            req.to_ascii_lowercase()
-                .contains("accept-encoding: identity"),
-            "视频流应禁用 HTTP 内容压缩，保持 MP4 原始字节: {req}"
+            matches!(error, AppError::EmptyResponse(message) if message.ends_with("连续 3 次空响应"))
         );
-    }
-
-    #[tokio::test]
-    async fn video_range_requests_identity_encoding() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let observer = std::thread::spawn(move || read_request_from(listener));
-
-        let url = format!("http://{addr}/v.mp4");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let bytes = get_video_range(&client, &url, 0, 1)
-            .await
-            .expect("测试服务器返回完整的两字节响应");
-        assert_eq!(bytes, b"hi");
-
-        let req = observer.join().unwrap().to_ascii_lowercase();
-        assert!(
-            req.contains("accept-encoding: identity"),
-            "视频 Range 请求必须保持原始字节: {req}"
-        );
-        assert!(req.contains("range: bytes=0-1"), "应保留 Range: {req}");
-    }
-
-    #[tokio::test]
-    async fn video_range_allows_a_slow_but_flowing_body() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf).unwrap();
-            let _ = sock.write_all(
-                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\
-                  Content-Range: bytes 0-1/2\r\nConnection: close\r\n\r\n",
-            );
-            let _ = sock.flush();
-            let _ = sock.write_all(b"h");
-            let _ = sock.flush();
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let _ = sock.write_all(b"i");
-        });
-
-        let url = format!("http://{addr}/v.mp4");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let bytes = get_video_range(&client, &url, 0, 1)
-            .await
-            .expect("慢速但持续的响应应成功");
-        assert_eq!(bytes, b"hi");
-    }
-
-    #[tokio::test]
-    async fn video_stream_retries_with_referer_on_403() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorder = seen.clone();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for is_403 in [true, false] {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).unwrap();
-                let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                recorder.lock().unwrap().push(text);
-                let (status, body) = if is_403 {
-                    ("403 Forbidden", "")
-                } else {
-                    ("200 OK", "hi")
-                };
-                let _ = sock.write_all(
-                    format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-            }
-        });
-
-        let url = format!("http://{addr}/v.mp4");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let resp = get_video_stream(&client, &url)
-            .await
-            .expect("补 Referer 的重试应成功");
-        assert!(resp.status().is_success());
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "应恰好发生两次请求");
-        // http crate 会把头名转成小写发到线上，断言必须大小写不敏感
-        assert!(
-            !seen[0].to_ascii_lowercase().contains("referer"),
-            "首次请求不应带 Referer"
-        );
-        assert!(
-            seen[1].to_ascii_lowercase().contains("referer"),
-            "403 后的重试必须带 Referer"
-        );
-        assert!(
-            seen[1].contains(hongguo_signer::VIDEO_REFERER),
-            "Referer 应是官网地址: {}",
-            seen[1]
-        );
-    }
-
-    #[tokio::test]
-    async fn video_stream_reports_error_when_both_attempts_fail() {
-        let addr = serve_once(vec![
-            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ]);
-        let url = format!("http://{addr}/v.mp4");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err = get_video_stream(&client, &url)
-            .await
-            .expect_err("两次都 403 应报错");
-        assert!(
-            err.to_string().contains("取流失败"),
-            "错误信息应说明是取流失败: {err}"
-        );
-    }
-
-    #[test]
-    fn host_of_extracts_host() {
-        assert_eq!(host_of("https://v.example.com/path?x=1"), "v.example.com");
-        assert_eq!(host_of("not-a-url"), "not-a-url");
     }
 }

@@ -1022,7 +1022,7 @@ function planStream(plan) {
   if (!m) return null;
   const chapter = state.chapters[state.index] || {};
   const cacheId = (chapter.id || '') + ':' + (plan.quality || 0);
-  return { port: m[1], path: m[2], key: plan.decryptionKey || '', id: cacheId };
+  return { port: m[1], path: m[2], key: plan.decryptionKey || '', id: cacheId, quality: plan.quality || 0 };
 }
 
 function streamQuery(stream) {
@@ -1031,6 +1031,7 @@ function streamQuery(stream) {
 }
 
 async function probeStream(stream) {
+  // 服务端优先用已解密的本地 mp4 探测（零网络），没有缓存时才走上游。
   const res = await fetch('/probe?' + streamQuery(stream));
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) throw new Error(data.error || '探测失败');
@@ -1063,7 +1064,8 @@ MseStream.prototype.load = function (startTime, duration) {
 };
 
 MseStream.prototype.tcURL = function (start) {
-  return '/tc?' + streamQuery(this.stream) + '&start=' + start.toFixed(3) + '&h=720';
+  const h = this.stream.quality >= 1080 ? 1080 : 720;
+  return '/tc?' + streamQuery(this.stream) + '&start=' + start.toFixed(3) + '&h=' + h;
 };
 
 MseStream.prototype.startAt = function (startTime) {
@@ -1361,6 +1363,17 @@ async function playEpisode(index, opts = {}) {
 let consecutivePlayFails = 0;
 let prefetchSeq = 0;
 let lastPrefetchKey = '';
+// 起播即后台预热下一集：解析地址（缓存 45 分钟）并触发首段 CDN 预热，
+// 等用户切到下一集时 resolve 直接命中缓存，首段已就绪。
+function warmNextEpisode() {
+  const chapters = state.chapters || [];
+  const next = chapters[state.index + 1];
+  if (!next || !state.drama) return;
+  const q = settingsState.quality || 0;
+  api({ action: 'preload', drama: state.drama, chapter: next, index: state.index + 1, quality: q })
+    .then((plan) => { if (plan && plan.session) api({ action: 'release', session: plan.session }).catch(() => {}); })
+    .catch(() => {});
+}
 function schedulePrefetch() {
   if (settingsState.direct) return; // 直连模式不占用宿主机带宽做预缓冲
   const key = (state.drama && state.drama.id) + ':' + state.index;
@@ -1373,21 +1386,22 @@ function schedulePrefetch() {
     const chapters = state.chapters || [];
     if (!drama || chapters.length < 2) return;
     const idx = state.index;
+    // 只预取下 N 集：下集是唯一的顺序需求，往回预取纯属浪费带宽与 CPU。
     const targets = [];
     for (let d = 1; d <= 10; d++) {
       if (idx + d < chapters.length) targets.push(idx + d);
-      if (idx - d >= 0) targets.push(idx - d);
     }
+    const q = settingsState.quality || 0;
     for (const i of targets) {
       if (my !== prefetchSeq) return;
       try {
-        const plan = await api({ action: 'preload', drama: drama, chapter: chapters[i], index: i, quality: 0 });
+        const plan = await api({ action: 'preload', drama: drama, chapter: chapters[i], index: i, quality: q });
         if (plan && plan.session) api({ action: 'release', session: plan.session }).catch(() => {});
         clog('prefetch ep ' + (i + 1) + ' bytes=' + ((plan && plan.prefetchedBytes) || 0));
       } catch (e) { /* 忽略 */ }
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 150));
     }
-  }, 1500);
+  }, 900);
 }
 
 async function applyPlan(plan, startTime) {
@@ -1399,6 +1413,7 @@ async function applyPlan(plan, startTime) {
       $('p-error').hidden = true;
       $('p-loading').hidden = false;
       schedulePrefetch();
+      warmNextEpisode();
       return;
     }
     teardownPlayer();
@@ -1419,10 +1434,12 @@ async function applyPlan(plan, startTime) {
     if (hevc) {
       playDirect(stream, startTime || 0, token);
       schedulePrefetch();
+      warmNextEpisode();
       return;
     }
     await startMse(stream, startTime || 0, token);
     schedulePrefetch();
+    warmNextEpisode();
   } catch (e) {
     clog('applyPlan 异常: ' + ((e && e.message) || e));
     $('p-loading').hidden = true;

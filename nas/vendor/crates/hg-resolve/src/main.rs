@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use hongguo_api::client::ApiEnv;
 use hongguo_api::detail::fetch_episode_list;
+use hongguo_api::params::DetailRequestPolicy;
 use hongguo_api::play_url::{fetch_play_url, register_content_type};
+use hongguo_api::params::SingleModelRequest;
 use hongguo_api::stream_pick::DecoderCapability;
 use hongguo_signer::device::{anonymous_cookie, DeviceProfile};
 
@@ -28,14 +30,32 @@ async fn build_env(device_path: &PathBuf) -> Result<ApiEnv, String> {
     }
 
     eprintln!("[device] 首次运行：注册新设备…");
-    let reg_env = ApiEnv::anonymous(Default::default());
-    let reg = hongguo_api::register::register_device(&reg_env)
-        .await
-        .map_err(|e| format!("设备注册失败: {e}"))?;
+    let mut device = DeviceProfile::fresh_register_profile("", "");
+    let reg_env = ApiEnv {
+        proxy: Default::default(),
+        device: device.clone(),
+        cookie: None,
+        x_tt_token: None,
+    };
+    let material = hongguo_api::register::RegisterMaterial::mint();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let reg = hongguo_api::register::register_material(
+        &reg_env,
+        &material,
+        hongguo_api::register::REGISTER_ORIGIN,
+        now_ms,
+    )
+    .await
+    .map_err(|e| format!("设备注册失败: {e:?}"))?;
     let mut device = DeviceProfile::fresh_register_profile(&reg.cdid, &reg.openudid);
     device.set("device_id", &reg.device_id);
     device.set("iid", &reg.install_id);
-    device.set_ttreq(Some(reg.ttreq.clone()));
+    if !reg.ttreq.is_empty() {
+        device.set_ttreq(Some(reg.ttreq.clone()));
+    }
     let env = ApiEnv {
         proxy: Default::default(),
         cookie: Some(anonymous_cookie(&device)),
@@ -119,12 +139,9 @@ async fn main() {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let _ = std::fs::create_dir_all(&work_dir);
-    hongguo_api::metasec::configure_app(
-        &work_dir.join("hg-metasec.db"),
-        Arc::new(FileSessions {
-            path: work_dir.join("hg-metasec-sessions.json"),
-        }),
-    );
+    hongguo_api::metasec::configure_app(Arc::new(FileSessions {
+        path: work_dir.join("hg-metasec-sessions.json"),
+    }));
 
     let env = match build_env(&device_path).await {
         Ok(env) => env,
@@ -170,7 +187,7 @@ async fn main() {
     if forced_ct > 0 {
         eprintln!("[detail] 跳过（使用缓存 content_type={forced_ct}）");
     } else {
-        match fetch_episode_list(&series_id, &env).await {
+        match fetch_episode_list(&series_id, DetailRequestPolicy::default(), &env).await {
             Ok(list) => {
                 content_type = list.content_type;
                 eprintln!(
@@ -190,7 +207,7 @@ async fn main() {
     // 官方 APK 片段（MetaSec v5 物料）偶发 404：重试两次再放弃
     let mut attempt = 0;
     let play_result = loop {
-        match fetch_play_url(&vid, definition, DecoderCapability::full(), &env).await {
+        match fetch_play_url(&vid, definition, DecoderCapability::full(), SingleModelRequest::default(), &env).await {
             Ok(info) => break Ok(info),
             Err(e) => {
                 let text = e.to_string();

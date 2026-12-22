@@ -263,7 +263,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	response := ""
 
-	// 预取：官方 App 通道预热下一集地址（前端用的是 action=preload）
+	// 预取：官方 App 通道预热下一集地址，并把首字节抓进本地缓存（前端用的是 action=preload）
 	if action == "preload" && sidecarReady() {
 		if out, ok := appPreload(r.Context(), payload); ok {
 			response = string(out)
@@ -277,6 +277,11 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 		} else {
 			log.Printf("resolve sidecar-first 失败，回退 core: %v", ferr)
 		}
+	}
+
+	// 解析成功后立刻预热首段（并行，不阻塞返回），首播时 /dec 读本地流服务命中已缓存的首段。
+	if action == "resolve" || action == "fallback" {
+		appWarmFirstSegment(response)
 	}
 
 	if response == "" {

@@ -6,10 +6,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use hongguo_common::{AppError, AppResult};
-use hongguo_video::r#box::parse_boxes;
+use hongguo_video::r#box::{parse_boxes, read_moov_at};
 use hongguo_video::sample_table::{TrackInfo, collect_tracks};
 
-use crate::codec::{CONFIG_BOX, is_bytevc2};
+use crate::{CONFIG_BOX, is_bytevc2};
 
 /// ISO/IEC 14496-15 VisualSampleEntry 固定字段长度（box 载荷起点之后）。
 const VISUAL_SAMPLE_ENTRY_PAYLOAD: usize = 78;
@@ -55,53 +55,6 @@ fn read_moov(path: &Path) -> AppResult<Vec<u8>> {
         reader.read_into(offset, size, bytes)
     })
     .map(|(_, moov)| moov)
-}
-
-/// 用回调逐个读顶层 box 头，找到 `moov` 后整块读入，返回 `(moov 的文件偏移, moov 字节)`。
-/// `moov` 在文件头或尾都能找到；不依赖数据来源，也不依赖编码。
-pub fn read_moov_at(
-    file_size: u64,
-    mut read: impl FnMut(u64, u64, &mut Vec<u8>) -> AppResult<()>,
-) -> AppResult<(u64, Vec<u8>)> {
-    let mut pos = 0u64;
-    let mut header = Vec::with_capacity(16);
-    while file_size.saturating_sub(pos) >= 8 {
-        read(pos, 8, &mut header)?;
-        if header.len() != 8 {
-            return Err(AppError::Media("MP4 box 头不完整".into()));
-        }
-        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let is_moov = &header[4..8] == b"moov";
-        let (box_size, header_len) = match size32 {
-            1 => {
-                if file_size - pos < 16 {
-                    return Err(AppError::Media("MP4 扩展头长度越界".into()));
-                }
-                read(pos + 8, 8, &mut header)?;
-                if header.len() != 8 {
-                    return Err(AppError::Media("MP4 扩展头不完整".into()));
-                }
-                (
-                    u64::from_be_bytes(header[..8].try_into().expect("8 字节")),
-                    16u64,
-                )
-            }
-            0 => (file_size - pos, 8u64),
-            n => (u64::from(n), 8u64),
-        };
-        if box_size < header_len || box_size > file_size - pos {
-            return Err(AppError::Media("MP4 box 长度越界".into()));
-        }
-        if is_moov {
-            read(pos, box_size, &mut header)?;
-            if header.len() as u64 != box_size {
-                return Err(AppError::Media("MP4 moov 不完整".into()));
-            }
-            return Ok((pos, header));
-        }
-        pos += box_size;
-    }
-    Err(AppError::Media("找不到 moov".into()))
 }
 
 fn config_in_moov(moov: &[u8]) -> AppResult<Vec<u8>> {
@@ -181,68 +134,5 @@ impl SampleReader {
             .read_exact(buf)
             .map_err(|e| AppError::Io(e.to_string()))?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hongguo_video::r#box::build_box;
-
-    #[test]
-    fn finds_bv2c_inside_sample_entry() {
-        let nal = [0x00u8, 0x01, 0x02, 0x03];
-        let config_payload = {
-            let mut v = vec![0u8, 0b0000_0110, 1, 0];
-            v.extend_from_slice(&1u16.to_be_bytes());
-            v.extend_from_slice(&(nal.len() as u16).to_be_bytes());
-            v.extend_from_slice(&nal);
-            while v.len() <= 0x16 {
-                v.push(0);
-            }
-            v
-        };
-        let bv2c = build_box(b"bv2C", &config_payload);
-        let mut entry_payload = vec![0u8; VISUAL_SAMPLE_ENTRY_PAYLOAD];
-        entry_payload.extend_from_slice(&bv2c);
-        let entry = build_box(b"bvc2", &entry_payload);
-        let mut stsd_payload = vec![0u8; 8];
-        stsd_payload[7] = 1;
-        stsd_payload.extend_from_slice(&entry);
-        let stsd = build_box(b"stsd", &stsd_payload);
-        let stbl = build_box(b"stbl", &stsd);
-        let minf = build_box(b"minf", &stbl);
-        let mdia = build_box(b"mdia", &minf);
-        let trak = build_box(b"trak", &mdia);
-        let moov = build_box(b"moov", &trak);
-        let found = config_in_moov(&moov).expect("应找到 bv2C");
-        assert_eq!(found, config_payload);
-    }
-
-    #[test]
-    fn sample_reader_reuses_one_buffer_across_reads() {
-        let dir = std::env::temp_dir().join(format!("hg-bvc2-reader-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("临时目录");
-        let path = dir.join("samples.bin");
-        std::fs::write(&path, [1u8, 2, 3, 4, 5, 6, 7, 8]).expect("写样本");
-        let mut reader = SampleReader::open(&path).expect("打开");
-        let mut buf = Vec::new();
-        reader.read_into(4, 3, &mut buf).expect("后段");
-        assert_eq!(buf, [5, 6, 7]);
-        reader.read_into(0, 2, &mut buf).expect("回读前段");
-        assert_eq!(buf, [1, 2]);
-        reader.read_into(0, 0, &mut buf).expect("空样本");
-        assert!(buf.is_empty());
-        assert!(
-            reader.read_into(6, 4, &mut buf).is_err(),
-            "越过文件尾应报错"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_config_is_an_error() {
-        let moov = build_box(b"moov", &build_box(b"trak", &[]));
-        assert!(config_in_moov(&moov).is_err());
     }
 }

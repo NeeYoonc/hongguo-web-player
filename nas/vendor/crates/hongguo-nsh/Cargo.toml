@@ -1,0 +1,61 @@
+[package]
+name = "hongguo-nsh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+[features]
+source-build = ["hongguo-playback/source-build"]
+
+[build-dependencies]
+embed-resource = "=3.0.12"
+serde_json = "1"
+
+[dependencies]
+nsh-core.workspace = true
+nsh-base = { workspace = true, features = ["rich-editor"] }
+nsh-updater.workspace = true
+env_logger = "0.11"
+hongguo-nsh-video-api = { path = "../hongguo-nsh-video-api" }
+hongguo-common = { path = "../hongguo-common" }
+hongguo-video = { path = "../hongguo-video" }
+hongguo-service = { path = "../hongguo-service" }
+hongguo-playback = { path = "../hongguo-playback" }
+hongguo-native-clock = { path = "../hongguo-native-clock" }
+hongguo-media-types = { path = "../hongguo-media-types" }
+hongguo-stream = { path = "../hongguo-stream" }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+tokio = { version = "1", features = ["sync", "net", "macros"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+hongguo-store = { path = "../hongguo-store" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hongguo-nsh-video-macos = { path = "../hongguo-nsh-video-macos" }
+nsh-platform-macos.workspace = true
+block2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+hongguo-nsh-video-windows = { path = "../hongguo-nsh-video-windows" }
+nsh-platform-windows.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+hongguo-nsh-video-ios = { path = "../hongguo-nsh-video-ios" }
+nsh-platform-ios.workspace = true
+objc2 = "0.6"
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "UIApplication", "UIResponder", "UIView", "UIViewController", "UIWindow", "UIWindowScene", "UIWindowSceneGeometry", "UIWindowSceneGeometryPreferences", "UIWindowSceneGeometryPreferencesIOS", "UIOrientation", "UIScene", "UIDocumentPickerViewController"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString", "NSRunLoop", "NSTimer"] }
+block2 = "0.6"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1.1"

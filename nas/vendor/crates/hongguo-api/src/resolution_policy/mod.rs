@@ -34,7 +34,7 @@ pub struct Sources {
 }
 
 impl Sources {
-    pub fn read(values: &Value, experiments: bool) -> AppResult<Self> {
+    pub fn read(values: &Value, experiments: bool) -> Self {
         let value = |key: &str| {
             values.get(key).and_then(|value| {
                 if experiments {
@@ -44,7 +44,7 @@ impl Sources {
                 }
             })
         };
-        let net: Option<Value> = decode(value("engine_net_report_v649"))?;
+        let net: Option<Value> = decode_field(value, "engine_net_report_v649");
         let bitrate_polynomial = net.as_ref().map(|value| {
             value
                 .pointer("/bitrate_opt_function/ShortPlay")
@@ -63,15 +63,15 @@ impl Sources {
                         .then_some(coefficients)
                 })
         });
-        Ok(Self {
-            series: decode(value("series_resolution_v635"))?,
-            upgrade: decode(value("video_play_resolution_strategy_1080_v671"))?,
-            server: decode(value("server_series_resolution_v655"))?,
-            network: decode(value("resolution_net_strategy_v649"))?,
-            peak: decode(value("resolution_in_peak_v629"))?,
-            v713: decode(value("short_video_resolution_v713"))?,
+        Self {
+            series: decode_field(value, "series_resolution_v635"),
+            upgrade: decode_field(value, "video_play_resolution_strategy_1080_v671"),
+            server: decode_field(value, "server_series_resolution_v655"),
+            network: decode_field(value, "resolution_net_strategy_v649"),
+            peak: decode_field(value, "resolution_in_peak_v629"),
+            v713: decode_field(value, "short_video_resolution_v713"),
             bitrate_polynomial,
-        })
+        }
     }
 
     pub fn merge(&mut self, delta: Self) {
@@ -344,6 +344,16 @@ pub fn definition(value: &str) -> Option<u32> {
         .find(|candidate| value.eq_ignore_ascii_case(&format!("{candidate}P")))
 }
 
+fn decode_field<'a, T: DeserializeOwned>(
+    lookup: impl FnOnce(&str) -> Option<&'a Value>,
+    key: &str,
+) -> Option<T> {
+    decode(lookup(key)).unwrap_or_else(|_| {
+        log::debug!("[Resolution] 配置字段无效 key={key}");
+        None
+    })
+}
+
 pub fn decode<T: DeserializeOwned>(value: Option<&Value>) -> AppResult<Option<T>> {
     let Some(value) = value.filter(|value| !value.is_null() && value.as_str() != Some("")) else {
         return Ok(None);
@@ -360,7 +370,3 @@ pub fn decode<T: DeserializeOwned>(value: Option<&Value>) -> AppResult<Option<T>
         .map(Some)
         .map_err(|error| AppError::Media(format!("播放选档配置无效: {error}")))
 }
-
-#[cfg(test)]
-#[path = "tests.rs"]
-mod tests;

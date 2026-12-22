@@ -1,0 +1,33 @@
+use nsh_base::theme;
+use nsh_core::prelude::*;
+
+pub(crate) fn header_tab(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
+    nsh_base::button()
+        .min_h(px(24.0))
+        .h_6()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .bg(move || theme().background.opacity(0.0))
+        .text_color(move || theme().muted_foreground)
+        .selected_style(super::palette::selected)
+        .hover(super::palette::highlighted)
+        .active(|style| style.opacity(0.75))
+        .focus_visible(crate::ui::palette::keyboard_focus)
+        .transition()
+        .duration(move || {
+            if reduce_motion() {
+                0.0
+            } else {
+                crate::ui::motion::FAST_MS
+            }
+        })
+        .child(
+            text(label)
+                .text_xs()
+                .line_height(px(16.0))
+                .font_weight(FontWeight::NORMAL),
+        )
+}

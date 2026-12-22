@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::model::{EpisodeList, RelatedItem, RelatedSeries, SeriesCreator, SeriesMeta};
-use hongguo_common::model::Episode;
+use hongguo_common::model::{Episode, EpisodePlaybackMetadata};
 use hongguo_common::utils::json::{check_code_in, int_field, str_field, str_field_any};
 use hongguo_common::{AppError, AppResult};
 
@@ -79,17 +79,55 @@ pub(super) fn parse_related_series(value: &Value) -> AppResult<RelatedSeries> {
 }
 
 /// 从 detail 响应里解析分集。
-pub fn parse_episodes(response: &Value) -> AppResult<EpisodeList> {
+pub fn parse_episodes(response: &Value, series_id: &str) -> AppResult<EpisodeList> {
     check_code_in(response, "详情接口")?;
 
-    let data = response
+    let node = response
         .get("data")
-        .and_then(Value::as_object)
-        .filter(|d| !d.is_empty())
-        .ok_or_else(|| AppError::Media("响应里没有 data".into()))?;
+        .and_then(|data| data.get(series_id))
+        .ok_or_else(|| AppError::Media(format!("分集详情响应里没有剧集 {series_id}")))?;
+    episode_list_of(series_id, node)
+}
 
-    let (sid, node) = data.iter().next().expect("data 已确认非空");
-    episode_list_of(sid, node)
+pub(super) fn parse_single_detail_episodes(
+    response: &Value,
+    series_id: &str,
+) -> AppResult<EpisodeList> {
+    check_code_in(response, "详情接口")?;
+    let node = single_detail_node(response, series_id)
+        .ok_or_else(|| AppError::Media(format!("单剧详情响应里没有剧集 {series_id}")))?;
+    let video_data = node.get("video_data").unwrap_or(node);
+    let returned_id = [video_data.get("series_id_str"), video_data.get("series_id")]
+        .into_iter()
+        .flatten()
+        .find_map(|id| {
+            id.as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| id.as_u64().map(|value| value.to_string()))
+        });
+    if returned_id.is_some_and(|returned| returned != series_id) {
+        return Err(AppError::Media(format!(
+            "单剧详情响应与剧集 {series_id} 不匹配"
+        )));
+    }
+    episode_list_of_data(series_id, video_data)
+}
+
+fn single_detail_node<'a>(response: &'a Value, series_id: &str) -> Option<&'a Value> {
+    let data = response.get("data")?;
+    data.get(series_id).or_else(|| {
+        [
+            "video_data",
+            "video_list",
+            "series_title",
+            "series_id_str",
+            "series_id",
+        ]
+        .into_iter()
+        .any(|field| data.get(field).is_some())
+        .then_some(data)
+    })
 }
 
 /// 批量形态：`data` 的每个 series 各解析一条（官方预取对 6 部剧打一次
@@ -115,7 +153,12 @@ pub fn parse_episodes_batch(response: &Value) -> AppResult<Vec<EpisodeList>> {
 
 /// 单剧节点 → `EpisodeList`（`parse_episodes` 的主体抽出，批量共用）。
 fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
-    let video_data = node.get("video_data").cloned().unwrap_or(Value::Null);
+    let video_data = node.get("video_data").unwrap_or(&Value::Null);
+    episode_list_of_data(series_id, video_data)
+}
+
+fn episode_list_of_data(series_id: &str, video_data: &Value) -> AppResult<EpisodeList> {
+    let video_platform = video_data.get("video_platform").and_then(Value::as_i64);
 
     let list = video_data
         .get("video_list")
@@ -125,10 +168,19 @@ fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
     let mut episodes: Vec<Episode> = list
         .iter()
         .filter_map(|item| {
-            let vid = item.get("vid")?.as_str()?.to_string();
+            let vid = item.get("vid")?.as_str()?;
+            let vid_index = u32::try_from(item.get("vid_index")?.as_u64()?).ok()?;
+            if vid.trim().is_empty() || vid_index == 0 {
+                return None;
+            }
             Some(Episode {
-                vid_index: item.get("vid_index").and_then(Value::as_u64).unwrap_or(0) as u32,
-                vid,
+                vid_index,
+                vid: vid.to_owned(),
+                playback: Some(EpisodePlaybackMetadata {
+                    content_type: item.get("content_type").and_then(Value::as_i64),
+                    video_platform,
+                    disable_play: item.get("disable_play").and_then(Value::as_bool) == Some(true),
+                }),
                 title: item
                     .get("title")
                     .and_then(Value::as_str)
@@ -153,11 +205,17 @@ fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
         return Err(AppError::Media("分集列表为空".into()));
     }
     episodes.sort_by_key(|e| e.vid_index);
+    // Stable sort keeps the first row for a repeated episode number. Duplicate
+    // keys otherwise collapse a tile in the keyed episode grid.
+    episodes.dedup_by_key(|e| e.vid_index);
 
-    let cover = str_field_any(&video_data, &["series_cover", "cover_url"]);
+    let cover = str_field_any(video_data, &["series_cover", "cover_url"]);
     Ok(EpisodeList {
         series_id: series_id.to_string(),
-        title: str_field_any(&video_data, &["series_title"]),
+        highlight: (episodes.len() == 1)
+            .then(|| crate::highlight::parse(video_data, None, series_id))
+            .flatten(),
+        title: str_field_any(video_data, &["series_title"]),
         cover,
         episodes,
         followed_cnt: video_data
@@ -171,12 +229,49 @@ fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
     })
 }
 
+/// 当前 UTC 毫秒；系统时钟不可用/早于纪元时退回 0（未知一律落未上线）。
+fn now_utc_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// 二态上线判定（无未知态）：只有正面证据才算已上线，其余一律未上线。
+/// 明确的未来排期（`online_time_ms > now_ms`）优先判未上线。
+fn derive_is_online(vd: &Value, online_time_ms: i64, now_ms: i64) -> bool {
+    if online_time_ms > now_ms {
+        return false;
+    }
+    if online_time_ms > 0 {
+        return true;
+    }
+    has_valid_episode(vd)
+}
+
+/// `video_list` 是否含至少一条有效分集（与 `episode_list_of_data` 同口径：
+/// 非空 `vid`、`vid_index` 可转 `u32` 且 >= 1；无效行不算上线证据）。
+fn has_valid_episode(vd: &Value) -> bool {
+    vd.get("video_list")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                let vid = item.get("vid").and_then(Value::as_str).unwrap_or_default();
+                !vid.trim().is_empty()
+                    && item
+                        .get("vid_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|index| u32::try_from(index).ok())
+                        .is_some_and(|index| index > 0)
+            })
+        })
+}
+
 /// 解析 video_detail 响应。字段在 `data[series_id]` 下（与 preload 的
 /// `video_data` 包一层不同，这个端点是平铺的），两层都兜一下。
 pub fn parse_series_meta(response: &Value, series_id: &str) -> AppResult<SeriesMeta> {
     check_code_in(response, "详情元信息接口")?;
-    let node = response
-        .pointer(&format!("/data/{series_id}"))
+    let node = single_detail_node(response, series_id)
         .or_else(|| {
             response
                 .get("data")
@@ -210,6 +305,9 @@ pub fn parse_series_meta(response: &Value, series_id: &str) -> AppResult<SeriesM
     }
 
     let sid = str_field_any(vd, &["series_id_str", "series_id"]);
+    // 官方下发为 unix 秒；对外契约统一 UTC 毫秒
+    let online_time = int_field(vd, "online_time").saturating_mul(1_000);
+    let is_online = derive_is_online(vd, online_time, now_utc_ms());
     Ok(SeriesMeta {
         series_id: if sid.is_empty() {
             series_id.to_string()
@@ -256,7 +354,8 @@ pub fn parse_series_meta(response: &Value, series_id: &str) -> AppResult<SeriesM
         // 官方模型对照字段：防御性读取，缺席走默认值
         pay_info: vd.get("pay_info").cloned().unwrap_or(Value::Null),
         // 官方下发为 unix 秒；对外契约统一 UTC 毫秒
-        online_time: int_field(vd, "online_time") * 1000,
+        online_time,
+        is_online,
         update_tag: str_field_any(vd, &["episode_right_text", "update_tag"]),
         // 追更按钮显隐判定：0=连载中 1=已完结；缺席按连载中处理
         series_status: int_field(vd, "series_status"),
@@ -311,274 +410,191 @@ fn parse_creators(vd: &Value) -> Vec<SeriesCreator> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod episode_tests {
+    use super::{parse_episodes, parse_episodes_batch, parse_single_detail_episodes};
     use serde_json::json;
 
-    fn real_response() -> Value {
-        json!({
-            "code": 0,
-            "data": {
-                "7687919221593885758": {
-                    "video_data": {
-                        "series_title": "二嫁有喜",
-                        "series_cover": "https://cdn/cover.jpg",
-                        "celebrities": [
-                            { "nickname": "演员甲" },
-                            { "nickname": "演员乙" }
-                        ],
-                        "abstract_tags": [],
-                        "video_list": [
-                            { "vid": "v2", "vid_index": 2, "title": "第二集", "duration": 92 },
-                            { "vid": "v1", "vid_index": 1, "title": "第一集", "duration": 155 }
-                        ]
-                    }
-                }
-            }
-        })
+    #[test]
+    fn archive_ignores_invalid_episode_rows_and_keeps_the_selected_child_metadata() {
+        let response = json!({"data": {"100": {"video_data": {
+            "video_platform": 3,
+            "video_list": [
+                {"vid":"blank-index"},
+                {"vid":"zero", "vid_index":0},
+                {"vid":"negative", "vid_index":-1},
+                {"vid":"overflow", "vid_index":4294967297_u64},
+                {"vid":"  ", "vid_index":1},
+                {"vid":"episode-one", "vid_index":1, "content_type":1004}
+            ]
+        }}}});
+        let series = parse_episodes_batch(&response).expect("one valid episode archive");
+        let episodes = &series[0].episodes;
+        assert_eq!(episodes.len(), 1);
+        let episode = &episodes[0];
+        assert_eq!(episode.vid, "episode-one");
+        assert_eq!(episode.vid_index, 1);
+        let playback = episode.playback.expect("metadata from this archive");
+        assert_eq!(playback.content_type, Some(1004));
+        assert_eq!(playback.video_platform, Some(3));
     }
 
     #[test]
-    fn parses_real_shape_ignoring_decoy_arrays() {
-        let list = parse_episodes(&real_response()).unwrap();
-        assert_eq!(list.series_id, "7687919221593885758");
-        assert_eq!(list.title, "二嫁有喜");
-        assert_eq!(list.cover, "https://cdn/cover.jpg");
-        assert_eq!(list.episodes.len(), 2, "不能把 celebrities 当成分集");
-        assert_eq!(list.episodes[0].vid, "v1", "应按 vid_index 升序");
-        assert_eq!(list.episodes[0].title, "第一集");
-        assert_eq!(list.episodes[0].duration, 155, "时长（秒）随分集带出");
-    }
-
-    #[test]
-    fn falls_back_to_cover_url() {
-        let v = json!({
-            "code": 0,
-            "data": { "1": { "video_data": {
-                "cover_url": "https://cdn/b.jpg",
-                "video_list": [{ "vid": "a", "vid_index": 1 }]
-            }}}
-        });
-        assert_eq!(parse_episodes(&v).unwrap().cover, "https://cdn/b.jpg");
-    }
-
-    #[test]
-    fn missing_video_list_errors() {
-        let v = json!({ "code": 0, "data": { "1": { "video_data": { "celebrities": [] } } } });
-        let err = parse_episodes(&v).unwrap_err();
-        assert!(err.to_string().contains("video_data.video_list"));
-    }
-
-    #[test]
-    fn empty_video_list_errors() {
-        let v = json!({ "code": 0, "data": { "1": { "video_data": { "video_list": [] } } } });
-        assert!(parse_episodes(&v).is_err(), "空列表不能当成正常结果");
-    }
-
-    #[test]
-    fn business_code_errors() {
-        let v: Value = serde_json::json!({ "code": 101000, "message": "服务异常", "data": {} });
-        let err = parse_episodes(&v).unwrap_err();
-        assert!(err.to_string().contains("101000"));
-    }
-
-    #[test]
-    fn parses_series_meta_from_video_detail() {
-        let v: Value = serde_json::json!({
-            "code": 0,
-            "data": {
-                "7678641104899542041": {
-                    "series_id_str": "7678641104899542041",
-                    "series_title": "序列：我一人即是黄昏议会",
-                    "series_cover": "https://example/cover.heic",
-                    "series_intro": "穿越者落地成盒，重启人生第二回合。",
-                    "followed_cnt": "1069774",
-                    "series_play_cnt": "5160926",
-                    "hot_score": 44270843,
-                    "record_info": { "record_number": "（番茄）网微剧备字（2026）第847205号", "show": true },
-                    "secondary_infos": [
-                        { "content": "第1季", "data_type": 0, "highlight": true },
-                        { "content": "玄幻", "data_type": 3 },
-                        { "content": "逆袭", "data_type": 3 },
-                        { "content": "忽略项", "data_type": 9 }
-                    ],
-                    "pay_info": { "need_pay": true, "price": "18.0" },
-                    "online_time": 1790000000,
-                    "series_status": 0,
-                    "episode_right_text": "更新至45集",
-                    "episode_total_cnt": 80,
-                    "update_info": {
-                        "show_update_frequency": "每周六更新5集",
-                        "update_tag_text": "连载"
-                    },
-                    "latest_consumed_item_id": "7690802329313872921",
-                    "main_creator_users": [
-                        {
-                            "base_info": {
-                                "user_id": "2007062623837002",
-                                "user_name": "林间剧场",
-                                "user_avatar": "http://example/av.jpg"
-                            },
-                            "user_tag": {
-                                "creator_type": 2,
-                                "sub_title_list": [{ "text": "出品方", "text_ext": 0 }]
-                            }
-                        },
-                        { "base_info": { "user_name": "" } }
-                    ]
-                }
-            }
-        });
-        let m = parse_series_meta(&v, "7678641104899542041").unwrap();
-        assert_eq!(m.title, "序列：我一人即是黄昏议会");
-        assert_eq!(m.followed_cnt, 1_069_774, "字符串形态计数要能解析");
-        assert_eq!(m.play_cnt, 5_160_926);
-        assert_eq!(m.hot_score, 44_270_843, "热度值直取 hot_score");
-        assert_eq!(m.season, "第1季");
-        assert_eq!(m.tags, vec!["玄幻", "逆袭"], "data_type=3 才是题材标签");
-        assert_eq!(m.record_number, "（番茄）网微剧备字（2026）第847205号");
-        assert_eq!(m.intro, "穿越者落地成盒，重启人生第二回合。");
+    fn repeated_episode_numbers_collapse_to_the_first_row() {
+        let response = json!({"data": {"100": {"video_data": {
+            "video_list": [
+                {"vid":"episode-one", "vid_index":1},
+                {"vid":"episode-two", "vid_index":2},
+                {"vid":"episode-two-repeated", "vid_index":2},
+                {"vid":"episode-three", "vid_index":3}
+            ]
+        }}}});
+        let list = parse_episodes(&response, "100").expect("deduplicated episode archive");
         assert_eq!(
-            m.update_tag, "更新至45集",
-            "统计行原文取 episode_right_text"
+            list.episodes
+                .iter()
+                .map(|episode| (episode.vid_index, episode.vid.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "episode-one"), (2, "episode-two"), (3, "episode-three")]
         );
-        assert_eq!(m.series_status, 0, "连载剧");
-        assert_eq!(m.update_frequency, "每周六更新5集");
-        assert_eq!(m.episode_total_cnt, 80);
-        assert_eq!(m.online_time, 1_790_000_000_000);
-        assert_eq!(m.latest_consumed_vid, "7690802329313872921");
-        assert!(
-            m.pay_info
-                .get("need_pay")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            "pay_info 原样透传"
-        );
-        assert_eq!(m.creators.len(), 1);
-        assert_eq!(m.creators[0].name, "林间剧场");
-        assert_eq!(m.creators[0].role, "出品方");
-        assert_eq!(m.creators[0].user_id, "2007062623837002");
-        assert_eq!(m.creators[0].avatar, "http://example/av.jpg");
     }
 
     #[test]
-    fn series_meta_alignment_fields_default_when_absent() {
-        let v: Value = serde_json::json!({
-            "code": 0,
-            "data": { "1": { "series_id_str": "1", "series_title": "t" } }
+    fn single_archive_selects_the_requested_series() {
+        let response = json!({"data": {
+            "100": {"video_data": {"video_list": [{"vid":"other", "vid_index":1}]}},
+            "200": {"video_data": {"video_list": [{"vid":"wanted", "vid_index":1}]}}
+        }});
+        let list = parse_episodes(&response, "200").expect("requested series");
+        assert_eq!(list.episodes[0].vid, "wanted");
+        assert!(parse_episodes(&response, "300").is_err());
+        assert!(parse_single_detail_episodes(&response, "300").is_err());
+    }
+
+    #[test]
+    fn direct_single_detail_supplies_episodes_from_the_same_response() {
+        let video_data = json!({"series_id_str":"100", "video_platform":3,
+            "video_list": [{"vid":"wanted", "vid_index":1, "content_type":1004, "disable_play":true}]
         });
-        let m = parse_series_meta(&v, "1").unwrap();
-        assert!(m.update_tag.is_empty());
-        assert_eq!(m.series_status, 0, "缺席按连载中处理");
-        assert!(m.update_frequency.is_empty(), "无 update_info 对象即空");
-        assert_eq!(m.episode_total_cnt, 0);
-        assert_eq!(m.online_time, 0);
-        assert!(m.latest_consumed_vid.is_empty());
-        assert!(m.pay_info.is_null());
+        for response in [
+            json!({"data":{"100":video_data}}),
+            json!({"data":{"video_data":video_data}}),
+            json!({"data":video_data}),
+        ] {
+            let list = parse_single_detail_episodes(&response, "100").expect("valid single detail");
+            assert_eq!(list.episodes[0].vid, "wanted");
+            let playback = list.episodes[0].playback.unwrap();
+            assert_eq!(playback.content_type, Some(1004));
+            assert!(playback.disable_play);
+            assert!(parse_single_detail_episodes(&response, "200").is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod series_meta_tests {
+    use super::{derive_is_online, now_utc_ms, parse_series_meta};
+    use crate::detail::model::SeriesMeta;
+    use serde_json::{Value, json};
+
+    const NOW_MS: i64 = 1_800_000_000_000;
+
+    fn detail(video_data: Value) -> Value {
+        json!({"code": 0, "data": {"100": {"video_data": video_data}}})
     }
 
     #[test]
-    fn finished_series_has_no_update_info() {
-        let v: Value = serde_json::json!({
-            "code": 0,
-            "data": {
-                "7679720313600347198": {
-                    "series_id_str": "7679720313600347198",
-                    "series_title": "神豪：大风刮来的全能系统",
-                    "series_status": 1,
-                    "episode_right_text": "全139集",
-                    "episode_cnt": 139
-                }
-            }
-        });
-        let m = parse_series_meta(&v, "7679720313600347198").unwrap();
-        assert_eq!(m.series_status, 1, "完结剧");
-        assert_eq!(m.update_tag, "全139集");
-        assert!(m.update_frequency.is_empty(), "完结剧无更新频率");
+    fn released_series_with_positive_evidence_are_online() {
+        assert!(derive_is_online(&json!({}), 1, NOW_MS));
+        assert!(derive_is_online(
+            &json!({"video_list": [{"vid": "ep-1", "vid_index": 1}]}),
+            0,
+            NOW_MS
+        ));
+        // 有效分集混在无效行里仍算正面证据。
+        assert!(derive_is_online(
+            &json!({"video_list": [
+                {"vid": " ", "vid_index": 1},
+                {"vid": "ep-2", "vid_index": 2}
+            ]}),
+            0,
+            NOW_MS
+        ));
     }
 
     #[test]
-    fn guess_cell_items_live_in_cell_data() {
-        let v: Value = serde_json::json!({
-            "code": 0,
-            "data": [
-                { "cell_name": "相关作品", "video_data": [
-                    { "series_id": "1", "title": "第二季", "episode_cnt": 52 }
-                ]},
-                { "cell_name": "猜你喜欢", "cell_data": [
-                    { "cell_name": "双列短剧", "video_data": [
-                        { "series_id": "2", "title": "A 剧", "score": "8.0", "play_cnt": 443041, "episode_cnt": 121 }
-                    ]},
-                    { "cell_name": "双列短剧", "video_data": [
-                        { "series_id": "3", "title": "B 剧" }
-                    ]}
-                ]}
-            ]
-        });
-        let rel = parse_related_series(&v).unwrap();
-        assert_eq!(rel.works.len(), 1);
-        assert_eq!(rel.guess.len(), 2, "cell_data 里的条目要拍平进猜你喜欢");
-        assert_eq!(rel.guess[0].score, 8.0);
-        assert_eq!(rel.guess[0].play_cnt, 443_041);
+    fn missing_unreleased_and_invalid_evidence_default_to_upcoming() {
+        assert!(!derive_is_online(&json!({}), 0, NOW_MS));
+        // 无已上线语义把握的计数字段不单独作为正面证据。
+        assert!(!derive_is_online(
+            &json!({"online_time": 0, "episode_cnt": 12, "episode_total_cnt": 80,
+                "series_status": 1}),
+            0,
+            NOW_MS
+        ));
+        assert!(!derive_is_online(
+            &json!({"online_time": 0, "episode_cnt": 0, "episode_total_cnt": 80}),
+            0,
+            NOW_MS
+        ));
+        // 明确的未来排期即使带计数也判未上线。
+        assert!(!derive_is_online(
+            &json!({"episode_cnt": 12, "episode_total_cnt": 80,
+                "video_list": [{"vid": "ep-1", "vid_index": 1}]}),
+            NOW_MS + 1,
+            NOW_MS
+        ));
+        // 无效分集行不算证据（空 vid / vid_index=0 / 超出 u32 / 负数）。
+        assert!(!derive_is_online(
+            &json!({"video_list": [
+                {"vid": "  ", "vid_index": 1},
+                {"vid": "zero", "vid_index": 0},
+                {"vid": "overflow", "vid_index": 4294967297_u64},
+                {"vid": "negative", "vid_index": -1}
+            ]}),
+            0,
+            NOW_MS
+        ));
     }
 
     #[test]
-    fn parses_related_series_cells() {
-        let v: Value = serde_json::json!({
-            "code": 0,
-            "data": [
-                {
-                    "cell_name": "相关作品",
-                    "video_data": [
-                        {
-                            "series_id": "7664807332483697726",
-                            "title": "一年升一境凡人修仙之外门杂役",
-                            "cover": "https://cdn/c.jpg",
-                            "score": "8.0",
-                            "play_cnt": 5299902,
-                            "episode_cnt": 125,
-                            "video_desc": "只因凡品灵根",
-                            "tag_info": { "text": "第1季" }
-                        },
-                        {
-                            "series_id": "7664807332483697727",
-                            "title": "第四季",
-                            "episode_cnt": 0,
-                            "play_cnt": 0
-                        }
-                    ]
-                },
-                { "cell_name": "猜你喜欢", "video_data": [
-                    { "series_id": "999", "title": "别的剧", "episode_cnt": 10 }
-                ] }
-            ]
-        });
-        let rel = parse_related_series(&v).unwrap();
-        assert_eq!(rel.works.len(), 2);
-        assert_eq!(rel.works[0].tag, "第1季");
-        assert_eq!(rel.works[0].score, 8.0, "score 字符串形态要能读");
-        assert_eq!(rel.works[0].episode_cnt, 125);
-        assert_eq!(rel.works[1].tag, "即将上线", "无角标且未上线给兜底文案");
-        assert_eq!(rel.guess.len(), 1);
-        assert_eq!(rel.guess[0].series_id, "999");
-    }
+    fn parse_series_meta_maps_online_time_and_defaults_to_upcoming() {
+        let now_secs = now_utc_ms() / 1_000;
 
-    #[test]
-    fn items_without_vid_are_skipped() {
-        let v = json!({ "code": 0, "data": { "1": { "video_data": { "video_list": [
-            { "vid": "a", "vid_index": 1 }, { "title": "没有 vid" }, { "vid": "c", "vid_index": 3 }
-        ]}}}});
-        let list = parse_episodes(&v).unwrap();
-        assert_eq!(list.episodes.len(), 2);
-        assert_eq!(list.episodes[1].vid, "c");
-    }
+        let upcoming = parse_series_meta(
+            &detail(json!({"series_title": "待播剧", "episode_total_cnt": 80})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(upcoming.online_time, 0);
+        assert!(!upcoming.is_online);
+        let wire = serde_json::to_value(&upcoming).unwrap();
+        assert_eq!(wire["isOnline"], json!(false));
+        assert!(!SeriesMeta::default().is_online, "默认必须是未上线");
 
-    #[test]
-    fn missing_vid_index_sorts_first() {
-        let v = json!({ "code": 0, "data": { "1": { "video_data": { "video_list": [
-            { "vid": "b", "vid_index": 5 }, { "vid": "a" }
-        ]}}}});
-        let list = parse_episodes(&v).unwrap();
-        assert_eq!(list.episodes[0].vid, "a", "缺 vid_index 视作 0，排最前");
+        let future_secs = now_secs + 86_400;
+        let scheduled = parse_series_meta(
+            &detail(json!({"series_title": "排期剧", "online_time": future_secs})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(scheduled.online_time, future_secs * 1_000);
+        assert!(!scheduled.is_online);
+
+        let released = parse_series_meta(
+            &detail(json!({"series_title": "已上线", "online_time": 1_700_000_000})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(released.online_time, 1_700_000_000_000);
+        assert!(released.is_online);
+
+        let with_episodes = parse_series_meta(
+            &detail(json!({"series_title": "已上线无时间戳",
+                "video_list": [{"vid": "ep-1", "vid_index": 1}]})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(with_episodes.online_time, 0);
+        assert!(with_episodes.is_online);
     }
 }

@@ -1,0 +1,66 @@
+//! 番果应用数据与缓存目录解析。
+
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+/// 绝对数据根覆盖：移动端没有桌面数据目录语义（`dirs::data_dir()` 返回 `None`，回退会落到进程不可写的 `/data/local/tmp`，开库直接失败）。壳在启动最先把 app 私有目录钉进来，一次为准。
+static ABSOLUTE_DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// 缓存根覆盖（用户配置的 `cache_dir`，`None` = 跟随数据目录）。不是 OnceLock：设置保存后要即时作用于**新写入**的缓存，改目录不用重启。
+static CACHE_ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// 声明移动端绝对数据根。必须在任何路径解析前调用；优先级低于 `GUAVA_DATA_DIR`。
+pub fn set_absolute_data_root(dir: &Path) {
+    let _ = ABSOLUTE_DATA_ROOT.set(dir.to_path_buf());
+}
+
+/// 应用缓存根覆盖。启动装载与设置保存后调用（见 `Settings::cache_override`）。
+pub fn set_cache_root_override(dir: Option<PathBuf>) {
+    *CACHE_ROOT_OVERRIDE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = dir;
+}
+
+/// 应用数据目录。
+pub fn data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("GUAVA_DATA_DIR") {
+        return PathBuf::from(explicit);
+    }
+    if let Some(root) = ABSOLUTE_DATA_ROOT.get() {
+        return root.clone();
+    }
+    let parent = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+    parent.join("guava")
+}
+
+/// 缓存根：用户配置优先，否则跟随数据目录。数据库/崩溃日志/下载等用户数据
+/// 不走这里——可配置的只有可随时清的缓存。
+fn cache_root() -> PathBuf {
+    let configured = CACHE_ROOT_OVERRIDE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    configured.unwrap_or_else(data_dir)
+}
+
+/// 数据库文件名。
+pub const DB_FILE: &str = "guava.db";
+
+/// 兼容模式转码缓存目录。
+pub fn compat_cache_dir() -> PathBuf {
+    cache_root().join("compat-cache")
+}
+
+pub fn online_cache_dir() -> PathBuf {
+    cache_root().join("online-cache")
+}
+
+/// 封面转码缓存目录（HEIC→JPEG 产物，按 URL 哈希寻址，可随时清）。
+pub fn cover_cache_dir() -> PathBuf {
+    cache_root().join("cover-cache")
+}
+
+/// 数据库文件完整路径。
+pub fn db_file() -> PathBuf {
+    data_dir().join(DB_FILE)
+}

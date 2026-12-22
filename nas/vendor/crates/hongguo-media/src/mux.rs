@@ -1,0 +1,346 @@
+//! HEVC → MP4 封装：平台编码器（VideoToolbox / Media Foundation）吐出的 Annex-B 裸码流封成 MP4——音视频交织写进 `mdat`，样本表与参数集写进 `moov`。
+//! 关键决定：**faststart 恒开**（`moov` 在前，偏移写盘前算定）；**B 帧按解码序存放、`ctts` 记录合成偏移**（解码时间取「第 k 小的显示时间」，合成偏移 = 显示 − 解码，version 1 有符号）；
+//! **每样本一个 chunk**（`stco` 直接给绝对偏移）；**音轨直通**（明文 AAC 原样搬进产物，不解码重编码）。字节组装层在 [`crate::mp4`]，快速合并与重新封装共用。
+
+mod audio;
+mod fragment;
+mod hvcc;
+mod segment;
+mod timing;
+mod track;
+
+pub use segment::flatten_segment_window;
+
+use std::io::Write;
+use std::path::Path;
+
+use hongguo_common::{AppError, AppResult};
+use hongguo_video::r#box::build_box;
+
+use crate::mp4::{TrackSpec, build_moov, mdat_data_start, mdat_header, needs_wide_offsets};
+
+pub use audio::{AudioTrack, collect};
+pub use fragment::{AnnexbFrame, ArchiveHevc, ArchiveTiming, split_completed_gop, take_run};
+pub use timing::track_end_secs;
+use track::{AudioSpec, VideoSpec};
+
+/// 媒体时基：90kHz。视频与音频共用，25/30/60fps 都能整除。
+pub const MEDIA_TIMESCALE: u32 = 90_000;
+/// 电影时基：毫秒。
+pub const MOVIE_TIMESCALE: u32 = 1000;
+
+/// 音轨的封装计划：裁掉早于首帧视频的样本。
+struct AudioPlan<'a> {
+    /// 裁剪后的显示时间（媒体刻度）
+    ticks: Vec<u64>,
+    /// 裁剪后的样本数据
+    frames: &'a [(f64, Vec<u8>)],
+}
+
+impl<'a> AudioPlan<'a> {
+    /// 规划一条音轨：源音轨可比视频轨先开始（AAC priming + 视频轨延迟起步），这段头部按 `elst` 语义裁掉——
+    /// 容器没有 edit list 时 presentation 时间轴从 0 起算，早于首帧的音频会让播放器在画面出来前先播一段没画面的声音。
+    fn new(audio: &'a AudioTrack, first_video_tick: u64) -> AppResult<Self> {
+        let all = to_ticks(audio.samples.iter().map(|(pts, _)| *pts))?;
+        let start = all.partition_point(|t| *t < first_video_tick);
+        if start >= audio.samples.len() {
+            return Err(AppError::Media(
+                "音轨整段都早于视频首帧，没有可封装的音频".into(),
+            ));
+        }
+        Ok(Self {
+            ticks: all[start..].to_vec(),
+            frames: &audio.samples[start..],
+        })
+    }
+
+    /// 音轨的索引素材。
+    fn spec(&self, audio: &AudioTrack) -> AudioSpec {
+        let stts = runs_u32(&deltas(&self.ticks));
+        AudioSpec {
+            track_id: 2,
+            channels: audio.channels,
+            sample_rate: audio.sample_rate,
+            esds: audio.esds.clone(),
+            sizes: self.frames.iter().map(|(_, d)| d.len() as u32).collect(),
+            duration: total(&stts),
+            stts,
+        }
+    }
+}
+
+/// 封装成 MP4（faststart）：`frames` 是编码器输出 `(显示时间秒, Annex-B 数据, 是否关键帧)`，顺序是**解码序**；`audio` 传 `None` 表示没有音轨。
+pub fn mux_hevc(
+    output: &Path,
+    frames: &[(f64, Vec<u8>, bool)],
+    width: usize,
+    height: usize,
+    audio: Option<&AudioTrack>,
+) -> AppResult<u64> {
+    if frames.is_empty() {
+        return Err(AppError::Media("没有可封装的视频帧".into()));
+    }
+    if width > u16::MAX as usize || height > u16::MAX as usize {
+        return Err(AppError::Media(format!(
+            "分辨率 {width}x{height} 超出 MP4 容器上限"
+        )));
+    }
+    // 首帧必须是关键帧：播放器靠它起播，产物没有同步起点就只会黑屏
+    if !frames[0].2
+        || !hvcc::split(&frames[0].1)
+            .into_iter()
+            .any(hongguo_video::hevc::is_random_access_nal)
+    {
+        return Err(AppError::Media("第一帧不是关键帧，产物没有同步起点".into()));
+    }
+    let hevc = hvcc::extract(&frames[0].1)?;
+
+    // 1) 视频样本：Annex-B → HEVC 长度前缀样本
+    let mut video_data: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+    for (i, (_, data, _)) in frames.iter().enumerate() {
+        if data.is_empty() {
+            return Err(AppError::Media(format!("第 {i} 帧是空的")));
+        }
+        video_data.push(hvcc::to_sample(data)?);
+    }
+
+    // 2) 视频时间轴
+    let video_pts = to_ticks(frames.iter().map(|(pts, ..)| *pts))?;
+    let video_dts = decode_ticks(&video_pts);
+    let video_stts = runs_u32(&deltas(&video_dts));
+    let cts_values = cts(&video_pts, &video_dts);
+    // 全是 0 就说明没有 B 帧——`ctts` 这张表不必写
+    let video_ctts = if cts_values.iter().all(|v| *v == 0) {
+        Vec::new()
+    } else {
+        runs_i32(&cts_values)
+    };
+
+    // 3) 音轨：裁掉早于首帧视频的样本
+    let audio_plan = match audio {
+        Some(a) => Some(AudioPlan::new(a, video_pts[0])?),
+        None => None,
+    };
+
+    // 4) 交织顺序：视频按解码时间、音频按显示时间，同一时刻视频在前。
+    // 视频样本在 `mdat` 里必须保持解码序——`stco` 按写入序记录，而 `stsz`/`stts`/`ctts` 按样本序构建，错位整条轨就解不出来
+    let mut schedule: Vec<(u64, u8, usize)> =
+        Vec::with_capacity(video_data.len() + audio_plan.as_ref().map_or(0, |p| p.frames.len()));
+    for (i, dts) in video_dts.iter().enumerate() {
+        schedule.push((*dts, 0, i));
+    }
+    if let Some(plan) = &audio_plan {
+        for (i, ticks) in plan.ticks.iter().enumerate() {
+            schedule.push((*ticks, 1, i));
+        }
+    }
+    schedule.sort_by_key(|(tick, kind, idx)| (*tick, *kind, *idx));
+
+    // 5) 轨道素材
+    let video_spec = VideoSpec {
+        track_id: 1,
+        width: width as u32,
+        height: height as u32,
+        hevc,
+        sizes: video_data.iter().map(|d| d.len() as u32).collect(),
+        duration: total(&video_stts),
+        stts: video_stts,
+        ctts: video_ctts,
+        stss: sync_samples(frames),
+    };
+    let mut specs = vec![video_spec.build()];
+    if let (Some(plan), Some(audio)) = (&audio_plan, audio) {
+        specs.push(plan.spec(audio).build());
+    }
+    let mvhd = track::mvhd(movie_duration(&specs), specs.len() as u32 + 1);
+
+    // 6) 偏移：每样本在产物里的绝对位置
+    let total_payload: u64 = specs
+        .iter()
+        .flat_map(|s| s.sizes.iter())
+        .map(|v| u64::from(*v))
+        .sum();
+    let wide = needs_wide_offsets(total_payload);
+    let ftyp = ftyp();
+    let mut offsets: Vec<Vec<u64>> = specs.iter().map(|s| vec![0u64; s.sizes.len()]).collect();
+    // moov 长度只取决于样本数与偏移宽度，与偏移数值无关：先用占位偏移量一次长度，再带真实偏移重算一次
+    let moov_len = build_moov(&mvhd, &specs, &offsets, wide).len();
+    let data_start = mdat_data_start(ftyp.len(), moov_len, wide);
+    let mut cursor = data_start;
+    for (_, kind, idx) in &schedule {
+        let track = *kind as usize;
+        offsets[track][*idx] = cursor;
+        cursor += u64::from(specs[track].sizes[*idx]);
+    }
+    let moov = build_moov(&mvhd, &specs, &offsets, wide);
+    debug_assert_eq!(moov.len(), moov_len, "两次构建的 moov 长度应一致");
+
+    // 7) 落盘：[ftyp][moov][mdat]
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
+    }
+    let temp = hongguo_common::utils::path::temp_path_for(output);
+    // 上一轮崩在中途会留下半个临时文件。符号链接在解析阶段拒绝，不会删到外面。
+    hongguo_common::file_io::clear_for_replace(&temp).map_err(|e| AppError::Io(e.to_string()))?;
+    {
+        let mut file =
+            hongguo_common::file_io::create(&temp).map_err(|e| AppError::Io(e.to_string()))?;
+        let write = |file: &mut std::fs::File, buf: &[u8]| -> AppResult<()> {
+            file.write_all(buf).map_err(|e| AppError::Io(e.to_string()))
+        };
+        write(&mut file, &ftyp)?;
+        write(&mut file, &moov)?;
+        write(&mut file, &mdat_header(total_payload, wide))?;
+        for (_, kind, idx) in &schedule {
+            let data = match kind {
+                0 => &video_data[*idx],
+                _ => &audio_plan.as_ref().expect("音频计划存在").frames[*idx].1,
+            };
+            write(&mut file, data)?;
+        }
+        file.flush().map_err(|e| AppError::Io(e.to_string()))?;
+    }
+    let size = std::fs::metadata(&temp)
+        .map_err(|e| AppError::Io(e.to_string()))?
+        .len();
+    hongguo_common::file_io::rename(&temp, output).map_err(|e| {
+        let _ = hongguo_common::file_io::remove_file(&temp);
+        AppError::Io(format!("原子替换失败: {e}"))
+    })?;
+    Ok(size)
+}
+
+/// 平台后端复用的「音轨直通 + 封装」入口：音轨不解码、AAC 直通、faststart 封装，任何后端产出的 MP4 完全同构。
+/// 对外可见是刻意的：平台硬编（VT / MF）在 `hongguo-media-platform`，与本 crate 不同 crate，但必须产出与其他后端同构的容器。
+pub fn with_audio(
+    input: &Path,
+    demuxed: &crate::demux::Demuxed,
+    output: &Path,
+    units: &[(f64, Vec<u8>, bool)],
+    width: usize,
+    height: usize,
+) -> AppResult<u64> {
+    let audio = audio::collect(input, demuxed)?;
+    mux_hevc(output, units, width, height, audio.as_ref())
+}
+
+/// `ftyp`：声明容器品牌。
+fn ftyp() -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(b"isom"); // major_brand
+    p.extend(0x0000_0200u32.to_be_bytes()); // minor_version
+    p.extend_from_slice(b"isom");
+    p.extend_from_slice(b"mp41");
+    build_box(b"ftyp", &p)
+}
+
+/// 秒 → 媒体刻度。
+fn to_ticks(values: impl Iterator<Item = f64>) -> AppResult<Vec<u64>> {
+    let mut out = Vec::new();
+    for v in values {
+        if !v.is_finite() {
+            return Err(AppError::Media("时间戳不是有限数".into()));
+        }
+        if v < 0.0 {
+            return Err(AppError::Media(format!("时间戳为负: {v}")));
+        }
+        out.push((v * f64::from(MEDIA_TIMESCALE)).round() as u64);
+    }
+    Ok(out)
+}
+
+/// 解码时间：第 k 个样本的解码槽位取「第 k 小的显示时间」。无 B 帧的流显示序与解码序一致，直接用显示时间；B 帧流必须重排（`stts` 是解码轴、`ctts` 记合成偏移）。
+/// 重复的显示时间（畸形源）按一个刻度顶开：解码时间必须严格递增，否则解码器会认为时间轴倒退。
+fn decode_ticks(pts: &[u64]) -> Vec<u64> {
+    if pts.windows(2).all(|w| w[1] >= w[0]) {
+        return pts.to_vec();
+    }
+    let mut sorted = pts.to_vec();
+    sorted.sort_unstable();
+    let mut out = Vec::with_capacity(sorted.len());
+    let mut prev = 0u64;
+    for (i, v) in sorted.into_iter().enumerate() {
+        let v = if i > 0 && v <= prev { prev + 1 } else { v };
+        out.push(v);
+        prev = v;
+    }
+    out
+}
+
+/// 逐样本时长：相邻两点的差。最后一个沿用前一个（只有一个样本时为 1）。
+fn deltas(ticks: &[u64]) -> Vec<u32> {
+    if ticks.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<u32> = (1..ticks.len())
+        .map(|k| {
+            ticks[k]
+                .saturating_sub(ticks[k - 1])
+                .try_into()
+                .unwrap_or(u32::MAX)
+        })
+        .collect();
+    let last = out.last().copied().unwrap_or(1);
+    out.push(last);
+    out
+}
+
+/// 合成偏移：显示时间 − 解码时间。
+fn cts(pts: &[u64], dts: &[u64]) -> Vec<i32> {
+    pts.iter()
+        .zip(dts)
+        .map(|(p, d)| offset_i32(*p as i64 - *d as i64))
+        .collect()
+}
+
+/// 差值转成有符号 32 位（`ctts` 的取值范围）；超范围饱和而不是截断——截断会让播放器把帧放到错误的时间点。
+fn offset_i32(diff: i64) -> i32 {
+    i32::try_from(diff).unwrap_or(if diff < 0 { i32::MIN } else { i32::MAX })
+}
+
+/// 同步样本号（1 起）；全是关键帧时不写 `stss`——那张表缺省就是「全部同步」。
+fn sync_samples(frames: &[(f64, Vec<u8>, bool)]) -> Option<Vec<u32>> {
+    if frames.iter().all(|(_, _, key)| *key) {
+        return None;
+    }
+    Some(
+        frames
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, key))| *key)
+            .map(|(i, _)| i as u32 + 1)
+            .collect(),
+    )
+}
+
+/// 游程压缩：相邻相同的值并成一条。
+fn runs_u32(values: &[u32]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &v in values {
+        crate::mp4::push_run(&mut out, 1, v);
+    }
+    out
+}
+
+/// 游程压缩（合成偏移）。
+fn runs_i32(values: &[i32]) -> Vec<(u32, i32)> {
+    let mut out: Vec<(u32, i32)> = Vec::new();
+    for &v in values {
+        crate::mp4::push_run(&mut out, 1, v);
+    }
+    out
+}
+
+/// 一条轨的媒体时长 = 各游程的 `count × delta` 之和。
+fn total(runs: &[(u32, u32)]) -> u64 {
+    runs.iter().map(|&(n, d)| u64::from(n) * u64::from(d)).sum()
+}
+
+/// 电影时长：各轨 presentation 时长的最大值。
+fn movie_duration(specs: &[TrackSpec]) -> u64 {
+    specs
+        .iter()
+        .map(|s| track::to_movie(total(&s.stts)))
+        .max()
+        .unwrap_or(0)
+}

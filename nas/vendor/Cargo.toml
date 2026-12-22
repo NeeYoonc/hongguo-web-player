@@ -13,16 +13,29 @@ resolver = "3"
 members = [
     "crates/hg-resolve",
     "crates/hongguo-api",
-    "crates/hongguo-bytevc2",
     "crates/hongguo-common",
+    "crates/hongguo-media-types",
     "crates/hongguo-signer",
     "crates/hongguo-video",
 ]
+exclude = ["vendor/nsh", "vendor/wgpu-hal"]
 
 [workspace.package]
-version = "0.6.6"
+version = "0.10.4"
 edition = "2024"
 # 上游写的是其预期工具版本；这里取实际可用的 stable 下限
-rust-version = "1.85"
+rust-version = "1.99.1"
 license = "PolyForm-Noncommercial-1.0.0"
 authors = ["hongguo-desktop contributors"]
+
+[workspace.dependencies]
+nsh-core = { path = "vendor/nsh/crates/nsh-core" }
+nsh-base = { path = "vendor/nsh/crates/nsh-base", default-features = false }
+nsh-updater = { path = "vendor/nsh/crates/nsh-updater" }
+nsh-platform-macos = { path = "vendor/nsh/crates/nsh-platform-macos", default-features = false, features = ["svg", "updater"] }
+nsh-platform-windows = { path = "vendor/nsh/crates/nsh-platform-windows", default-features = false, features = ["svg", "net", "media", "updater", "webp"] }
+nsh-android-runtime = { package = "nsh-platform-android", path = "vendor/nsh/crates/nsh-platform-android", default-features = false, features = ["svg"] }
+nsh-platform-ios = { path = "vendor/nsh/crates/nsh-platform-ios", default-features = false, features = ["svg"] }
+
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

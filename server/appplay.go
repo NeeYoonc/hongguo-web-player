@@ -180,7 +180,18 @@ func resolveAppPlay(ctx context.Context, sid, vid string, def int) (*appPlayInfo
 var (
 	appPlayMu    sync.Mutex
 	appPlayCache = map[string]*appPlayInfo{}
+	appWarmed    = map[string]bool{}
 )
+
+// parseSession 解析 app-<sid>-<vid> 会话串。
+func parseSession(session string) (sid, vid string, def int, ok bool) {
+	rest := strings.TrimPrefix(session, "app-")
+	parts := strings.Split(rest, "-")
+	if len(parts) != 2 || !isDigits(parts[0]) || !isDigits(parts[1]) {
+		return "", "", 0, false
+	}
+	return parts[0], parts[1], 0, true
+}
 
 const appPlayTTL = 45 * time.Minute
 
@@ -201,6 +212,56 @@ func storeAppPlay(sid, vid string, def int, info *appPlayInfo) {
 	appPlayMu.Lock()
 	appPlayCache[appPlayKey(sid, vid, def)] = info
 	appPlayMu.Unlock()
+	go warmFirstSegment(sid, vid, def)
+}
+
+// warmFirstSegment 预热 CDN 首段字节（异步，仅一次）：首个 Range 请求（0..WARM_BYTES-1）
+// 会经过 /appplay 代理被 core 的本地流服务写入内存缓存，后续播放/解密直接命中。
+const appWarmBytes = 2 << 20
+
+func warmFirstSegment(sid, vid string, def int) {
+	if sid == "" || vid == "" || listenPort == 0 {
+		return
+	}
+	key := "warm:" + sid + "|" + vid + "|" + strconv.Itoa(def)
+	appPlayMu.Lock()
+	if _, ok := appWarmed[key]; ok {
+		appPlayMu.Unlock()
+		return
+	}
+	appWarmed[key] = true
+	appPlayMu.Unlock()
+	url := fmt.Sprintf("http://127.0.0.1:%d/appplay/%s/%s/%d", listenPort, sid, vid, def)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", appWarmBytes-1))
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if err != nil {
+		log.Printf("warm 首段失败 sid=%s vid=%s err=%v", sid, vid, err)
+		return
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	log.Printf("warm 首段完成 sid=%s vid=%s status=%d", sid, vid, resp.StatusCode)
+}
+
+// appWarmFirstSegment 从 resolve 响应里提取 sid/vid，后台预热首段。
+func appWarmFirstSegment(response string) {
+	var res struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Session string `json:"session"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(response), &res) != nil || !res.OK {
+		return
+	}
+	sid, vid, _, ok := parseSession(res.Data.Session)
+	if ok {
+		warmFirstSegment(sid, vid, 0)
+	}
 }
 
 // handleAppPlay 反向代理红果 CDN 流：/appplay/<sid>/<vid>/<def>，透传 Range。
@@ -298,6 +359,7 @@ func appPreload(ctx context.Context, payload map[string]any) ([]byte, bool) {
 		return nil, false
 	}
 	if info := cachedAppPlay(sid, vid, def); info != nil {
+		go warmFirstSegment(sid, vid, def)
 		return []byte(`{"ok":true,"data":{"prefetchedBytes":0,"session":"app-` + sid + "-" + vid + `"}}`), true
 	}
 	info, err := resolveAppPlay(ctx, sid, vid, def)

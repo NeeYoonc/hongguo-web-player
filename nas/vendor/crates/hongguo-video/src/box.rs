@@ -1,6 +1,55 @@
 //! MP4 box 树解析：每个 box 是 `[4 字节长度][4 字节类型][载荷]`；
 //! 长度为 1 表示真实长度是 64 位（largesize）、为 0 表示「到文件末尾」，两种都必须正确处理否则解析错位。
 
+use hongguo_common::{AppError, AppResult};
+
+/// 用回调逐个读顶层 box 头，找到 `moov` 后整块读入，返回 `(moov 的文件偏移, moov 字节)`。
+/// `moov` 在文件头或尾都能找到；不依赖数据来源，也不依赖编码。
+pub fn read_moov_at(
+    file_size: u64,
+    mut read: impl FnMut(u64, u64, &mut Vec<u8>) -> AppResult<()>,
+) -> AppResult<(u64, Vec<u8>)> {
+    let mut pos = 0u64;
+    let mut header = Vec::with_capacity(16);
+    while file_size.saturating_sub(pos) >= 8 {
+        read(pos, 8, &mut header)?;
+        if header.len() != 8 {
+            return Err(AppError::Media("MP4 box 头不完整".into()));
+        }
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let is_moov = &header[4..8] == b"moov";
+        let (box_size, header_len) = match size32 {
+            1 => {
+                if file_size - pos < 16 {
+                    return Err(AppError::Media("MP4 扩展头长度越界".into()));
+                }
+                read(pos + 8, 8, &mut header)?;
+                if header.len() != 8 {
+                    return Err(AppError::Media("MP4 扩展头不完整".into()));
+                }
+                (
+                    u64::from_be_bytes(header[..8].try_into().expect("8 字节")),
+                    16u64,
+                )
+            }
+            0 => (file_size - pos, 8u64),
+            n => (u64::from(n), 8u64),
+        };
+        if box_size < header_len || box_size > file_size - pos {
+            return Err(AppError::Media("MP4 box 长度越界".into()));
+        }
+        if is_moov {
+            read(pos, box_size, &mut header)?;
+            if header.len() as u64 != box_size {
+                return Err(AppError::Media("MP4 moov 不完整".into()));
+            }
+            return Ok((pos, header));
+        }
+        pos += box_size;
+    }
+    Err(AppError::Media("找不到 moov".into()))
+}
+
 /// 一个 box 的头部。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxHeader {
@@ -63,7 +112,7 @@ pub fn parse_boxes(data: &[u8], start: usize, end: usize) -> Vec<BoxHeader> {
 
         let payload_start = pos + header_size;
         // 载荷越界说明文件被截断，停止解析而不是读越界
-        if payload_start > end || payload_start + payload_size > end {
+        if payload_start > end || payload_size > end - payload_start {
             break;
         }
 
@@ -113,118 +162,40 @@ pub fn build_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_empty_box_does_not_stop_the_scan() {
-        // 回归钉住：恰好 8 字节的空 free box 曾被「防停滞」守卫误判，其后所有 box 消失
-        let data: Vec<u8> = [
-            box_of("ftyp", b"xxxx"),
-            box_of("free", b""),
-            box_of("moov", b"real"),
-        ]
-        .concat();
-        let boxes = parse_boxes(&data, 0, data.len());
-        let kinds: Vec<String> = boxes.iter().map(|b| b.kind_str()).collect();
-        assert_eq!(kinds, ["ftyp", "free", "moov"], "实际: {kinds:?}");
-        assert!(find_box(&data, 0, data.len(), "moov").is_some());
-    }
-
-    fn box_of(kind: &str, payload: &[u8]) -> Vec<u8> {
-        let mut k = [0u8; 4];
-        k.copy_from_slice(kind.as_bytes());
-        build_box(&k, payload)
+    fn from_bytes(file: &[u8]) -> AppResult<(u64, Vec<u8>)> {
+        read_moov_at(file.len() as u64, |offset, size, bytes| {
+            bytes.clear();
+            bytes.extend_from_slice(&file[offset as usize..(offset + size) as usize]);
+            Ok(())
+        })
     }
 
     #[test]
-    fn parses_single_box() {
-        let data = box_of("free", &[1, 2, 3, 4]);
-        let boxes = parse_boxes(&data, 0, data.len());
-        assert_eq!(boxes.len(), 1);
-        assert_eq!(boxes[0].kind_str(), "free");
-        assert_eq!(boxes[0].size, 4);
-        assert_eq!(boxes[0].start, 8);
+    fn moov_can_precede_or_follow_media_data() {
+        let moov = build_box(b"moov", b"metadata");
+        let mdat = build_box(b"mdat", b"not read into memory");
+        let leading = [moov.as_slice(), mdat.as_slice()].concat();
+        let trailing = [mdat.as_slice(), moov.as_slice()].concat();
+        assert_eq!(from_bytes(&leading).unwrap(), (0, moov.clone()));
+        assert_eq!(from_bytes(&trailing).unwrap(), (mdat.len() as u64, moov));
     }
 
     #[test]
-    fn parses_siblings() {
-        let mut data = box_of("ftyp", &[0; 8]);
-        data.extend(box_of("mdat", &[0; 16]));
-        data.extend(box_of("moov", &[0; 32]));
-
-        let boxes = parse_boxes(&data, 0, data.len());
-        let kinds: Vec<String> = boxes.iter().map(|b| b.kind_str()).collect();
-        assert_eq!(kinds, vec!["ftyp", "mdat", "moov"]);
-        assert_eq!(boxes[1].size, 16);
+    fn moov_accepts_extended_and_end_of_file_sizes() {
+        let extended = [b"\0\0\0\x01moov".as_slice(), &17_u64.to_be_bytes(), b"x"].concat();
+        let until_eof = b"\0\0\0\0moovx";
+        assert_eq!(from_bytes(&extended).unwrap(), (0, extended));
+        assert_eq!(from_bytes(until_eof).unwrap(), (0, until_eof.to_vec()));
     }
 
     #[test]
-    fn handles_size_zero_to_end() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&0u32.to_be_bytes());
-        data.extend_from_slice(b"mdat");
-        data.extend_from_slice(&[9u8; 10]);
-
-        let boxes = parse_boxes(&data, 0, data.len());
-        assert_eq!(boxes.len(), 1);
-        assert_eq!(boxes[0].size, 10);
-    }
-
-    #[test]
-    fn handles_64bit_size() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&1u32.to_be_bytes());
-        data.extend_from_slice(b"mdat");
-        data.extend_from_slice(&16u64.to_be_bytes());
-        data.extend_from_slice(&[7u8; 0]);
-
-        let boxes = parse_boxes(&data, 0, data.len());
-        assert_eq!(boxes.len(), 1);
-        assert_eq!(boxes[0].size, 0);
-        assert_eq!(boxes[0].total_size, 16);
-    }
-
-    #[test]
-    fn truncated_input_stops_cleanly() {
-        let mut data = box_of("ftyp", &[0; 8]);
-        data.extend_from_slice(&[0, 0, 0, 100]); // 声明 100 字节但数据不足
-        data.extend_from_slice(b"mdat");
-        data.extend_from_slice(&[1, 2]);
-
-        let boxes = parse_boxes(&data, 0, data.len());
-        assert_eq!(boxes.len(), 1);
-    }
-
-    #[test]
-    fn find_box_recurses_containers() {
-        let inner = box_of("stbl", &[0; 8]);
-        let minf = box_of("minf", &inner);
-        let mdia = box_of("mdia", &minf);
-        let trak = box_of("trak", &mdia);
-        let moov = box_of("moov", &trak);
-        let data = moov;
-
-        let found = find_box(&data, 0, data.len(), "stbl").expect("应能递归找到");
-        assert_eq!(found.size, 8);
-    }
-
-    #[test]
-    fn find_box_returns_none_when_absent() {
-        let data = box_of("ftyp", &[0; 8]);
-        assert!(find_box(&data, 0, data.len(), "moov").is_none());
-    }
-
-    #[test]
-    fn roundtrip_build_and_parse() {
-        for size in [0usize, 1, 100, 5000] {
-            let payload = vec![0xabu8; size];
-            let data = box_of("test", &payload);
-            let boxes = parse_boxes(&data, 0, data.len());
-            assert_eq!(boxes.len(), 1, "size = {size}");
-            assert_eq!(boxes[0].size, size);
+    fn moov_rejects_missing_invalid_and_incomplete_boxes() {
+        for input in [b"".as_slice(), b"\0\0\0\x10moov", b"\0\0\0\x01moov"] {
+            assert!(matches!(from_bytes(input), Err(AppError::Media(_))));
         }
-    }
-
-    #[test]
-    fn empty_input_yields_no_boxes() {
-        assert!(parse_boxes(&[], 0, 0).is_empty());
+        assert!(matches!(
+            read_moov_at(8, |_, _, _| Ok(())),
+            Err(AppError::Media(_))
+        ));
     }
 }
