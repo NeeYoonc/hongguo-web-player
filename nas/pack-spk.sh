@@ -168,6 +168,12 @@ DEFAULT_PORT=8788
 # 取流侧车（官方 App v5 通道）：二进制随 target 安装，设备档案放 var（升级保留）
 export HONGGUO_RESOLVE_BIN="$BASE/bin/hg-resolve"
 export HONGGUO_DEVICE_JSON="$VAR/hg-device.json"
+# 套件以 run-as=package 运行；若被 root 直接调用，先降权到套件账号，
+# 避免留下 root 所有的进程导致套件中心（hongguoweb 用户）无法结束/重启服务
+if [ "$(id -u)" = "0" ] && id hongguoweb >/dev/null 2>&1; then
+  exec su -s /bin/sh hongguoweb -c "SYNOPKG_PKGNAME='$PACKAGE_NAME' exec /bin/sh '$0' $1"
+fi
+
 DEP_PKG="__DEP_PKG__"
 
 resolve_port() {
@@ -179,11 +185,27 @@ resolve_port() {
   echo "$p"
 }
 
+# 取当前实例 pid：pid 文件优先；文件丢失/过期时按进程名兜底并回写 pid 文件
+running_pid() {
+  _p=""
+  if [ -f "$PID" ]; then
+    _p=$(cat "$PID" 2>/dev/null)
+    if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+      echo "$_p"
+      return 0
+    fi
+  fi
+  _p=$(pidof hongguoweb 2>/dev/null | awk '{print $1}')
+  if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+    echo "$_p" > "$PID" 2>/dev/null || true
+    echo "$_p"
+    return 0
+  fi
+  return 1
+}
+
 is_running() {
-  [ -f "$PID" ] || return 1
-  _p=$(cat "$PID" 2>/dev/null)
-  [ -n "$_p" ] || return 1
-  kill -0 "$_p" 2>/dev/null
+  running_pid >/dev/null 2>&1
 }
 
 setup_ffmpeg_shim() {
@@ -263,8 +285,8 @@ do_start() {
 }
 
 do_stop() {
-  if is_running; then
-    _p=$(cat "$PID")
+  _p=$(running_pid 2>/dev/null || true)
+  if [ -n "$_p" ]; then
     kill "$_p" 2>/dev/null
     i=0
     while [ "$i" -lt 10 ] && kill -0 "$_p" 2>/dev/null; do
@@ -273,6 +295,12 @@ do_stop() {
     done
     kill -9 "$_p" 2>/dev/null
   fi
+  # 兜底：清掉同名残留实例（例如 pid 文件丢失后遗留的进程）
+  for _q in $(pidof hongguoweb 2>/dev/null); do
+    kill "$_q" 2>/dev/null
+    sleep 1
+    kill -9 "$_q" 2>/dev/null
+  done
   rm -f "$PID"
   echo "已停止"
   return 0
